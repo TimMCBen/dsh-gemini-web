@@ -119,6 +119,65 @@ await check('a canned apology is repeated, not surfaced', async () => {
   assert.ok(!text.includes('encountering an error'))
 })
 
+await check('every canned refusal wording is recognized, not just the first', async () => {
+  // The site sends several wordings. One that is not recognized reaches the user
+  // as if it were the answer, which is the reported "the model cannot do tasks"
+  // symptom — so each observed wording must be guarded.
+  const apologies = [
+    'Sorry, something went wrong. Please try your request again.',
+    '我无法提供这方面的帮助，因为我只是一个语言模型。',
+    '我只是一个文本 AI，在这方面没法帮到你。',
+    "I'm having a hard time fulfilling your request. Can I help you with something else?",
+  ]
+  for (const apology of apologies) {
+    const chunks = await framesOf([[frameWith(apology)], [frameWith('The real answer arrives on the retry, and it is long enough.')]])
+    const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+    assert.equal(text, 'The real answer arrives on the retry, and it is long enough.', apology)
+  }
+})
+
+await check('a car that keeps refusing is replaced instead of returning the refusal', async () => {
+  // Apologies arrive in windows bound to one car, so retrying the same instance
+  // never recovered. The third turn comes from the rebuilt session and must be
+  // what the user sees; the refusal must not be surfaced even as the fallback.
+  const cars = ['car-a', 'car-b']
+  const sessions = {
+    ensure: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    warm() {},
+    invalidate() {},
+    discardCar(carId) {
+      assert.equal(carId, cars[0])
+      cars.shift()
+    },
+    rebuild: async () => ({ base: 'https://x', carId: cars[0], cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+  }
+  const chunks = await framesOf([
+    [frameWith('I seem to be encountering an error. Can I try something else for you?')],
+    [frameWith('I seem to be encountering an error. Can I try something else for you?')],
+    [frameWith('Here is the real answer from the second car, which is long enough.')],
+  ], { sessions })
+  const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(text, 'Here is the real answer from the second car, which is long enough.')
+})
+
+await check('refusals on every car fail loudly instead of answering with one', async () => {
+  // With one switch spent, further refusals mean the cars are refusing together.
+  // Returning the text would hand the user a fake answer; a thrown failure is
+  // what the runtime retries.
+  const sessions = {
+    ensure: async () => ({ base: 'https://x', carId: 'car-a', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    warm() {},
+    invalidate() {},
+    discardCar() {},
+    rebuild: async () => ({ base: 'https://x', carId: 'car-b', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+  }
+  const refusal = 'I seem to be encountering an error. Can I try something else for you?'
+  await assert.rejects(
+    () => framesOf([[frameWith(refusal)], [frameWith(refusal)], [frameWith(refusal)]], { sessions }),
+    (error) => error.code === CODES.SERVER,
+  )
+})
+
 console.log('tool envelope')
 
 await check('an envelope becomes tool calls with no prose leakage', async () => {

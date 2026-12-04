@@ -47,8 +47,14 @@ const MODELS = {
 /** How many characters of an answer are held back before any of it streams. */
 const HOLD_BACK = 40
 
-/** How many times a canned apology is repeated on the same car. */
-const APOLOGY_RETRIES = 2
+/**
+ * How many times a canned apology is repeated on the same car.
+ *
+ * Apologies arrive in windows, not singly: once a car starts answering with them
+ * it keeps doing so, so a third attempt on it only adds the seconds a switch to
+ * another car would have spent recovering.
+ */
+const APOLOGY_RETRIES = 1
 
 /** How many upstream turns one thread serves before history is replayed instead. */
 const MAX_THREAD_TURNS = 40
@@ -70,13 +76,18 @@ const IO_CONCURRENCY = 4
 const REPLAY_TOOL_CHARS = 1000
 
 /**
- * The site's canned apology, returned in place of a real answer.
+ * The site's canned refusal, returned in place of a real answer.
  *
  * The phrase alone is not proof: an ordinary technical answer may quote it. What
  * makes the answer canned is that it is *short* and starts with it, so every
  * caller pairs this with a length guard instead of re-running long answers.
+ *
+ * Every wording the site was observed to send is listed. A missing variant is not
+ * a cosmetic gap: it is a refusal that reaches the user as if it were an answer,
+ * which is exactly the "model cannot do tasks" symptom — so a variant that is
+ * added here is a bug fix, not a nicety.
  */
-const CANNED_APOLOGY = /encountering an error|encountered an error|having a hard time fulfilling/i
+const CANNED_APOLOGY = /encountering an error|encountered an error|having a hard time fulfilling|something went wrong[.,]? please try your request again|作为(?:一个)?语言模型|只是一个(?:文本|语言)\s*AI|(?:无法|没法)提供这(?:方面|类)的帮助/i
 
 /** A canned apology is a short refusal, never a long answer that quotes one. */
 const APOLOGY_MAX_CHARS = 300
@@ -683,7 +694,10 @@ export class GeminiWebAdapter {
      * Three things are repeated here, and nothing else:
      *
      *   - A canned apology, which is a successful stream the retry policy cannot
-     *     see, retried while still nothing has been shown to the user.
+     *     see: retried on the same car once, then on a different one, because
+     *     apologies arrive in windows bound to the instance and a car that has
+     *     started refusing keeps refusing. Surfacing one was the "the model
+     *     cannot do tasks" symptom.
      *   - An auth failure, once. A session is adopted from the last run without
      *     asking the site (that is what makes a warm start free), so the first
      *     turn after a long gap is where a cookie that has since expired shows up.
@@ -693,7 +707,8 @@ export class GeminiWebAdapter {
     const run = async () => {
       let healed = false
       let switched = false
-      for (let apology = 0; ;) {
+      let apologies = 0
+      for (;;) {
         let turn
         try {
           turn = await turnOnce()
@@ -721,9 +736,20 @@ export class GeminiWebAdapter {
           throw error
         }
         // A long answer that merely mentions an error phrase is not an apology;
-        // only a short newly-started refusal may be repeated.
-        if (textStarted || !isApology(turn.text) || apology >= APOLOGY_RETRIES) return turn
-        apology++
+        // only a short newly-started refusal is replaced.
+        if (textStarted || !isApology(turn.text)) return turn
+        // A refusal is never the answer. Once the one switch has been spent the
+        // cars are refusing together, so fail loudly: the runtime retries a
+        // thrown failure, and the user sees an error instead of a fake answer.
+        if (switched) {
+          throw new GeminiWebError('every car returned a canned refusal', CODES.SERVER, { retryable: true })
+        }
+        apologies++
+        if (apologies > APOLOGY_RETRIES) {
+          // The same car keeps refusing: this is a car window, not a fluke.
+          switched = true
+          await switchCar('the car returned a canned refusal')
+        }
       }
     }
 

@@ -198,11 +198,16 @@ sentence.
    executed as a call and swallowing the whole answer. Every tool result of a step
    is sent, not only the last one, and an envelope recognized after a text block
    has already opened still closes that block before the calls are emitted.
-2. **Canned apology.** The site sometimes returns "I encountered an error…" in
-   place of a real answer. It is transient, so it is repeated up to twice while
-   nothing has been shown. Only a *short* answer carrying the phrase counts; a long
-   technical answer that merely discusses an error is not re-run.
-3. **First 40 characters held back.** Both the envelope and the apology are
+2. **Canned refusal.** The site sometimes returns a short refusal in place of a
+   real answer: "I encountered an error…", "Sorry, something went wrong…", and the
+   Chinese "我只是一个语言模型 / 无法提供这方面的帮助" wordings. These arrive in
+   **windows bound to one car**, so retrying the same instance keeps refusing. One
+   repeat is allowed, then the turn moves to a different car; if that car refuses
+   too, the turn fails with `SERVER` so the runtime retries it. A refusal is never
+   returned as the answer — that is what looked like "the model cannot do tasks".
+   Only a *short* answer carrying a listed phrase counts; a long technical answer
+   that merely discusses an error is not re-run.
+3. **First 40 characters held back.** Both the envelope and the refusal are
    recognizable from the first characters, so text streams only once it is
    plainly prose.
 
@@ -255,7 +260,7 @@ first — the stale one.
 `providerRetryPolicy` asks for `maxRetries: 2` over
 `EMPTY_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT` with a 600 ms→8 s backoff.
 Two retries is measured: observed flakes recovered on the first repetition.
-The apology retry, the car switch and the session heal live above this policy
+The refusal retry, the car switch and the session heal live above this policy
 because none is visible to it (one is a successful stream, the other two happen
 before any yield).
 
