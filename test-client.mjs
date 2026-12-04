@@ -276,6 +276,13 @@ await check('it registers its config page on its own plugin card', async () => {
   assert.equal(slot.definition.key, 'dsh-gemini-web')
 })
 
+await check('it adds nothing to Settings → Models', async () => {
+  const mounted = mount({ ok: true, configured: false, base: 'https://gemini.example.test', userToken: '', hasPassword: false, session: { live: false } }, makeReact())
+  // The provider is configured on the plugin's own page; that page's rows cannot
+  // express a third-party account, so no seat there may be claimed.
+  assert.equal(mounted.registered.filter((entry) => entry.name === 'settings.models.provider-card').length, 0)
+})
+
 console.log('render')
 
 await check('an unconfigured machine renders the three account fields', async () => {

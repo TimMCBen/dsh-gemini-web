@@ -123,7 +123,7 @@ git clone https://github.com/dawn2766/dsh-gemini-web
 
 ```bash
 cd plugin
-node test.mjs          # 协议纯逻辑：解帧、工具信封、车道排序、失败边界
+node test.mjs          # 协议纯逻辑：解帧、工具信封、车道排序、失败边界、上下文回放
 node test-host.mjs     # Host 半边：模型注册、设置路由、凭据读写、越权防护
 node test-client.mjs   # 设置页：渲染、字段、不回显密码、错误处理、双语键一致
 ```

@@ -2,8 +2,8 @@
 
 Adds the Gemini models of a Gemini-Web proxy site to DeepSeek Harness as a
 **native** provider: provider id `gemini-web`, display name `Gemini-Web`, three
-models. The site address is per-machine configuration, entered in Settings — this
-package ships no endpoint of its own.
+models. The site address is per-machine configuration, entered on the plugin's own
+config page (插件 → Gemini-Web) — this package ships no endpoint of its own.
 
 Nothing leaves the DSH process. There is no gateway, no local port, and no
 OpenAI-protocol hop: the adapter speaks the site's own HTTP protocol directly.
@@ -20,29 +20,27 @@ OpenAI-protocol hop: the adapter speaks the site's own HTTP protocol directly.
 | `client.js` | Browser half: the configuration page on the plugin's own card |
 | `cordis.patch.yml` | Bundle patch row |
 
-## Two registrations a provider needs
+## One registration, and why there is not a second
 
-`ctx.llm.registerAdapter()` makes a route **run**, and that is all it does. The
-settings page lists a different table — the configurable-provider directory — so a
-route registered that way alone is invisible there and is silently dropped rather
-than shown with an error. Both registrations are therefore required:
+`ctx.llm.registerAdapter()` is the whole of it: it makes the route run, and the
+composer's model selector reads the live route table plus `listModels()`, so
+nothing else is needed for the provider to be usable.
 
-- `ctx.llm.registerAdapter([PROVIDER], adapter)` — the live route;
-- `ctx.llm.registerConfigurableProviders([{ provider, displayName, settingsNs, settingsPath }])`
-  — the directory row.
+DSH also offers `ctx.llm.registerConfigurableProviders()`, which feeds 设置 → 模型.
+This bundle deliberately does not call it. That page edits every row through one
+generic provider form whose curated layouts exist only for the two adapter
+families DSH ships, so a third-party route lands on its `unknown` layout: a hint
+where the fields go and a permanently disabled Apply button. Listing this provider
+there would therefore offer a card that cannot be configured, and imply its account
+is set up the way the others are. The account is machine state in the credential
+store, edited on the plugin's own page, so that page is the only correct place for
+it — and the models page stays honest by not mentioning this provider at all.
 
-A directory row only becomes *configured*, and so renderable, when its
-`settingsNs` resolves in the settings service. That service publishes namespaces
-for loader entries that export a `Config` schema with `toJSON`, which is why this
-package exports `Config = z.object({})`. Nothing is editable there by design: the
-account lives in the credential store. `ctx.settings.configure({ auto: false })`
-then suppresses the empty auto-generated page that schema would otherwise add.
-
-`settingsNs` must equal the loader entry id (`gemini-web` from
-`cordis.patch.yml`), not the package name.
-
-The composer's model selector reads a different source again — the live route
-plus `listModels()` — so it needs nothing beyond the adapter registration.
+Had a row been wanted, it would have taken a directory entry *plus* a `Config`
+schema projecting at least one **volatile** field: the settings service publishes
+namespaces only for entries that do, and an empty `z.object({})` yields no form, so
+the row is dropped silently with no error. `settingsNs` would have had to equal
+the loader entry id (`gemini-web` from `cordis.patch.yml`), not the package name.
 
 ## The configuration page is a plugin page, not a settings section
 
@@ -213,17 +211,17 @@ visible to it (one is a successful stream, the other happens before any yield).
 - **A TLS reset mid-body cannot be resumed.** The stream errors and the turn is
   retried from the top.
   `shortcut: body reads are not resumable, upgrade by persisting the frame offset and re-issuing with a resume token if the site ever offers one.`
-- **Only the current turn's images are uploaded.** Earlier images survive in a
-  live upstream thread; a replayed history carries placeholder text.
-  `shortcut: only the current message's images reach the model, upgrade by re-uploading every image in a replayed history.`
+- **Only the current step's images are sent.** An image already in a live upstream
+  thread needs no resending, so it is not resent; a replayed history over a rebuilt
+  thread carries placeholder text where an earlier image was.
+  `shortcut: only the current step's images reach the model, upgrade by re-uploading every image in a replayed history.`
 - **Token counts are estimates.** The site reports none, so usage is derived from
   character counts to keep the meter populated without pretending to measure.
 - **Snapshots expire after 20 h**, comfortably inside the cookie's own day, so a
   rebuild happens on an idle machine rather than mid-turn.
 - Quota is metered by the site per account and per car; this bundle does not add a
   local limit.
-- **The Settings → Models row has no editable editor.** The row and its models
-  appear, but the generic provider editor only has a curated layout for the two
-  built-in routes, so its form stays non-submittable for a third-party namespace.
-  Nothing is lost: the account is configured on the plugin's own page, which is
-  where it belongs; the models page is only where the route becomes visible.
+- **No row in 设置 → 模型.** See the earlier section: that page's generic editor
+  cannot configure a third-party account, so this bundle claims no seat there and
+  the account is configured on the plugin's own page. Models are still selectable
+  in the composer, which reads the live route rather than that page.

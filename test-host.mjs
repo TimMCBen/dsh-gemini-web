@@ -76,6 +76,8 @@ function fakeContext(options = {}) {
           if (index >= 0) registered.splice(index, 1)
         }
       },
+      // Present but unused by design: the plugin must not declare a provider
+      // directory entry, and the checks below read this list to prove it.
       registerConfigurableProviders(entries) {
         registered.push({ directory: entries })
         return () => {
@@ -181,35 +183,18 @@ await check('the LLM route is published once, under its own id', async () => {
   assert.deepEqual(info, { id: 'gemini-web', name: 'Gemini-Web' })
 })
 
-await check('the settings namespace resolves, so the provider row is not dropped', async () => {
-  // Settings → Models renders only rows whose `settingsNs` is a published namespace,
-  // and the settings service publishes one only when the Config schema projects at
-  // least one volatile field. An empty schema means no form, no namespace, and the
-  // row disappears with no error — the exact defect this guards.
+await check('the provider stays out of Settings → Models', async () => {
+  // That page edits rows through a generic provider form that only understands the
+  // adapter families DSH ships with, so a third-party route shows there as an
+  // uneditable card. This provider is configured on the plugin's own page instead,
+  // so declaring a directory entry would only offer a row nobody can configure.
   const { Config } = await import('./index.js')
-  assert.equal(Config.type, 'object')
-  const fields = Object.values(Config.dict ?? {})
-  assert.ok(fields.length > 0, 'the Config schema exposes at least one field')
-  assert.ok(fields.some((field) => field?.meta?.volatile === true), 'at least one field is volatile')
-})
-
-await check('the provider is declared to the configurable directory', async () => {
+  assert.equal(Config, undefined, 'no settings namespace is declared')
   const credentials = fakeCredentials()
   const { ctx, registered } = fakeContext({ credentials })
   apply(ctx)
-  // Settings → Models lists this directory, not the live route table; without the
-  // entry the provider runs but has no row and no models in that page.
-  const entry = registered.find((item) => item.directory !== undefined)
-  assert.ok(entry !== undefined)
-  assert.deepEqual(entry.directory, [{
-    provider: 'gemini-web',
-    displayName: 'Gemini-Web',
-    settingsNs: 'gemini-web',
-    settingsPath: [],
-  }])
-  // The namespace exists so the row resolves, but its page is the plugin's own.
-  const policy = registered.find((item) => item.presentation !== undefined)
-  assert.deepEqual(policy.presentation, { auto: false })
+  assert.equal(registered.filter((item) => item.directory !== undefined).length, 0)
+  assert.equal(registered.filter((item) => item.presentation !== undefined).length, 0)
 })
 
 await check('disposal withdraws the route', async () => {

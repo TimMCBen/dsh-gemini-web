@@ -267,6 +267,47 @@ await check('a tool result carrying an image is uploaded too', async () => {
   assert.ok(generate.body.includes('image%2Fpng'), 'the tool-result image reached the site')
 })
 
+await check('a session with no live thread replays its whole history', async () => {
+  // A restart empties the in-process thread map, so the next turn continues with
+  // no upstream conversation. Replaying only this step's messages replayed one
+  // line, and the model reported seeing no context at all.
+  const sent = await sentBodies({
+    readImage: async () => undefined,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'first question' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'first answer' }] },
+      { role: 'user', content: [{ type: 'text', text: 'second question' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'second answer' }] },
+      { role: 'user', content: [{ type: 'text', text: 'and again' }] },
+    ],
+  })
+  const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
+  const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
+  for (const line of ['first question', 'first answer', 'second question', 'second answer', 'and again']) {
+    assert.ok(decoded.includes(line), `the prompt carried: ${line}`)
+  }
+})
+
+await check('a very long history is replayed newest-first, not in full', async () => {
+  // A restart makes every turn replay from scratch, so an unbounded replay would
+  // resend the whole conversation on every turn and grow without limit.
+  const messages = []
+  for (let index = 0; index < 120; index++) {
+    messages.push({ role: 'user', content: [{ type: 'text', text: `Q${index}` }] })
+    messages.push({ role: 'assistant', content: [{ type: 'text', text: `A${index}` }] })
+  }
+  messages.push({ role: 'user', content: [{ type: 'text', text: 'final question' }] })
+  const sent = await sentBodies({ readImage: async () => undefined, messages })
+  const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
+  const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
+  // The newest exchange and the current question survive; the oldest is dropped.
+  assert.ok(decoded.includes('A119'), 'the newest turn was kept')
+  assert.ok(decoded.includes('Q119'), 'the newest question was kept')
+  assert.ok(decoded.includes('final question'), 'the current question was kept')
+  assert.ok(!decoded.includes('Q0'), 'the oldest turn was dropped')
+  assert.ok(decoded.length < 20_000, `the replay stayed bounded, was ${decoded.length} characters`)
+})
+
 await check('a text-only follow-up claims no image it was not given', async () => {
   // The prompt and the uploader share one definition of "fresh"; when they drifted,
   // the prompt announced an image from an earlier tool result and none was sent, so

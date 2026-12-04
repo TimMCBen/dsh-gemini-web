@@ -32,9 +32,6 @@
   "scripts": {
     "test": "node test.mjs && node test-host.mjs && node test-client.mjs"
   },
-  "dependencies": {
-    "@deepseek-ai/schemastery": "^3.20.0-alpha.2"
-  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

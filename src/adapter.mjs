@@ -48,6 +48,15 @@ const APOLOGY_RETRIES = 2
 
 /** How many upstream turns one thread serves before history is replayed instead. */
 const MAX_THREAD_TURNS = 40
+/**
+ * Messages replayed into a prompt when there is no upstream thread.
+ *
+ * A restart empties the thread map, so the next turn continues from nothing; the
+ * whole history then has to go in as text. Bounded to the newest exchanges — a long
+ * conversation replayed in full costs seconds of upstream prefill on every turn,
+ * and this is the same budget the site's own context would cover anyway.
+ */
+const REPLAY_TURNS = 40
 
 /** The site's canned apology, returned in place of a real answer. */
 const CANNED_APOLOGY = /encountering an error|encountered an error|having a hard time fulfilling/i
@@ -125,9 +134,17 @@ function promptOf(messages, head, threaded) {
   const current = last === undefined ? '' : textOf(last)
   let body = current
   if (!threaded) {
-    // Without a thread the model has no history at all, so replay this step's
-    // earlier messages as text. A threaded turn already holds them upstream.
-    const earlier = rest.slice(0, -1).filter((message) => textOf(message) !== '')
+    // No upstream thread — a fresh session, or one this process never adopted after
+    // a restart — so the model has no history at all, and all of it must be replayed
+    // as text. It has to come from the whole request, not just this step's messages:
+    // this step's slice holds one line, which is how a restarted session looked
+    // empty to the model.
+    // Bounded, because a long conversation would otherwise re-send everything on
+    // every turn after a restart: the newest lines are the ones that matter.
+    const earlier = messages
+      .filter((message) => message.role !== 'system' && message.role !== 'tool')
+      .filter((message) => message !== last && textOf(message) !== '')
+      .slice(-REPLAY_TURNS)
     if (earlier.length > 0) {
       const lines = earlier.map((message) => `${message.role === 'assistant' ? 'Assistant' : 'User'}: ${textOf(message)}`)
       body = `以下是此前的对话，请据此继续：\n\n${lines.join('\n\n')}\n\nUser: ${current}`

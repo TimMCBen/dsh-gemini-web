@@ -16,7 +16,6 @@
  * @module dsh-gemini-web
  */
 
-import z from '@deepseek-ai/schemastery'
 import { GeminiWebAdapter } from './src/adapter.mjs'
 import { SessionManager } from './src/session.mjs'
 
@@ -24,36 +23,10 @@ export const name = 'dsh-gemini-web'
 // `attachments` is here because the image path reads through it: without it the
 // adapter's `ctx.get('attachments')` stays undefined and every image is silently
 // dropped before it reaches the site.
-export const inject = ['llm', 'credentials', 'attachments', 'settings']
-
-/**
- * The settings namespace this bundle owns.
- *
- * A provider only reaches 设置 → 模型 when the configurable-provider directory
- * names a namespace, and the settings service only publishes a namespace for an
- * entry whose `Config` projects to at least one volatile field — an empty schema
- * yields no form and the entry is skipped, which silently removes the provider
- * row. So the schema declares the one field that is genuinely deployment
- * configuration rather than per-machine account state: the fallback site address,
- * used when the credential record names none. The account itself stays in the
- * credential store, and the generated page is switched off below.
- */
-export const Config = z.object({
-  baseURL: z.string().description('Fallback site address, used when the account record sets none').volatile(),
-})
+export const inject = ['llm', 'credentials', 'attachments']
 
 /** The provider route this bundle owns. */
 const PROVIDER = 'gemini-web'
-
-/**
- * The loader entry id, which is also the settings namespace.
- *
- * `cordis.patch.yml` inserts the entry as `id: gemini-web`, and the settings
- * service keys a namespace by that id, so the two must stay equal. The runtime id
- * is preferred when it is readable, so a forked bundle that renames its entry does
- * not have to edit this line.
- */
-const SETTINGS_NS = 'gemini-web'
 
 /** Route the Settings page calls. */
 const ROUTE = '/__dsh-gemini-web/api'
@@ -289,7 +262,7 @@ function normalizeAccount(input, current) {
  * Register the route and the provider adapter.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
  */
-export function apply(ctx, config) {
+export function apply(ctx) {
   const log = (message) => ctx.logger?.warn?.(`[dsh-gemini-web] ${message}`)
   let warnedNoCredentials = false
 
@@ -297,11 +270,7 @@ export function apply(ctx, config) {
   const readAccount = async () => {
     const seam = credentialsOf(ctx)
     if (seam === undefined) return undefined
-    const document = readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
-    // The profile may declare the address for a whole machine; the per-machine
-    // account record still wins, because that is where the user set it.
-    const declared = typeof config?.baseURL === 'string' ? config.baseURL.replace(/\/+$/, '') : ''
-    return document.base === '' && declared !== '' ? { ...document, base: declared } : document
+    return readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
   }
 
   /** Apply one mutation inside the seam's exclusive write path. */
@@ -371,6 +340,15 @@ export function apply(ctx, config) {
   }
 
   // The LLM route: one registration, disposed with this plugin's fibre.
+  //
+  // Deliberately *not* paired with `registerConfigurableProviders`. That directory
+  // feeds 设置 → 模型, whose rows are edited through a generic provider form — one
+  // that only has a curated layout for the two adapter families DSH ships with, so
+  // a third-party route appears there as an uneditable card. This provider's
+  // account lives in the credential store and is edited on the plugin's own page,
+  // so listing it in that page would offer a row that cannot be configured and
+  // imply this plugin is set up the way the others are. The composer's model
+  // selector reads the live route directly, so nothing else is affected.
   ctx.effect(
     () => ctx.llm.registerAdapter([PROVIDER], new GeminiWebAdapter({
       sessions,
@@ -379,27 +357,6 @@ export function apply(ctx, config) {
       log,
     })),
     'dsh-gemini-web: llm route',
-  )
-
-  // Without this the route runs but never appears in Settings → Models: that page
-  // lists the configurable-provider directory, not the live route table (the live
-  // route only lights the "active" dot). `settingsPath: []` means the whole
-  // namespace is the profile, which is right because there is no profile to edit.
-  ctx.effect(
-    () => ctx.llm.registerConfigurableProviders([{
-      provider: PROVIDER,
-      displayName: 'Gemini-Web',
-      settingsNs: SETTINGS_NS,
-      settingsPath: [],
-    }]),
-    'dsh-gemini-web: provider directory',
-  )
-
-  // The account is edited on the plugin's own page, so no generated Config form
-  // is wanted; without this the empty schema would still add a settings page.
-  ctx.effect(
-    () => ctx.settings.configure({ auto: false }),
-    'dsh-gemini-web: settings page policy',
   )
 
   /**

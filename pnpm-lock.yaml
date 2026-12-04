@@ -6,30 +6,4 @@ settings:
 
 importers:
 
-  .:
-    dependencies:
-      '@deepseek-ai/schemastery':
-        specifier: ^3.20.0-alpha.2
-        version: 3.20.0-alpha.2
-
-packages:
-
-  '@deepseek-ai/cosmokit@1.10.0-alpha.2':
-    resolution: {integrity: sha512-ijTy/TRrxTlbweBjBx/N9KkZrSOPYFdYsjvb5OkfgJtb8I8m8AZjcBiu9Mipqz392r2hhGFIjm+hgUfIbWCZCQ==}
-
-  '@deepseek-ai/schemastery@3.20.0-alpha.2':
-    resolution: {integrity: sha512-o0WnC245W+eOuAEdcdJTF0tvF7N+/lhOLJqjwDCD2+jlLBhE7+90yOKkYCiGnKUlObica0fQCaJLaFH+TLpNLw==}
-
-  '@standard-schema/spec@1.1.0':
-    resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
-
-snapshots:
-
-  '@deepseek-ai/cosmokit@1.10.0-alpha.2': {}
-
-  '@deepseek-ai/schemastery@3.20.0-alpha.2':
-    dependencies:
-      '@deepseek-ai/cosmokit': 1.10.0-alpha.2
-      '@standard-schema/spec': 1.1.0
-
-  '@standard-schema/spec@1.1.0': {}
+  .: {}
