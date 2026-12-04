@@ -1,9 +1,9 @@
 /**
  * Host-side integration check: `apply()` wired to a stand-in Cordis context.
  *
- * It proves the wiring the running Harness depends on — one prompt title, the
- * published LLM models, the browser-safe account view, the Settings route's
- * admission and validation, and that the password never crosses the route.
+ * It proves the wiring the running Harness depends on — the published LLM route,
+ * the browser-safe account view, the Settings route's admission and validation,
+ * and that the password never crosses the route.
  *
  * Nothing here touches the network: the credential seam and the session are
  * stand-ins, so this runs in a second instead of paying for a login.
@@ -18,6 +18,7 @@ import { apply } from './index.js'
 // A save also proves the account by logging in. Nothing here may touch the
 // network, so every fetch refuses immediately: the tests then assert what was
 // stored regardless of the login verdict.
+const realFetch = globalThis.fetch
 globalThis.fetch = async () => {
   throw Object.assign(new Error('network disabled in tests'), { name: 'TypeError' })
 }
@@ -49,7 +50,6 @@ function fakeCredentials() {
 /** The smallest Cordis context `apply()` actually uses. */
 function fakeContext(options = {}) {
   const disposers = []
-  const registrations = []
   const routes = []
   const registered = []
   const ctx = {
@@ -64,7 +64,8 @@ function fakeContext(options = {}) {
       const dispose = factory()
       disposers.push({ dispose, label })
       return () => {
-        disposers.splice(disposers.findIndex((entry) => entry.dispose === dispose), 1)
+        const index = disposers.findIndex((entry) => entry.dispose === dispose)
+        if (index >= 0) disposers.splice(index, 1)
         dispose?.()
       }
     },
@@ -111,15 +112,14 @@ function fakeContext(options = {}) {
   // Cordis hands `inject` the same context with the service mounted on it, so
   // the plugin reaches `webCtx.webServer` and `webCtx.effect`.
   ctx.webServer = webServer
-  const wanted = options.webServer !== undefined
-  if (!wanted) {
+  if (options.webServer === undefined) {
     // Without a web server there is no route to mount; the plugin must still
     // wire its LLM route.
     ctx.inject = (names, run) => {
       if (!names.includes('webServer')) run(ctx)
     }
   }
-  return { ctx, disposers, registered, routes, webServer, registrations }
+  return { ctx, disposers, registered, routes }
 }
 
 /** A stand-in HTTP request carrying `body`. */
@@ -129,6 +129,7 @@ function fakeRequest(method, body) {
   return {
     method,
     url: '/__dsh-gemini-web/api',
+    headers: { 'content-type': 'application/json' },
     on(event, handler) {
       if (!listeners.has(event)) listeners.set(event, [])
       listeners.get(event).push(handler)
@@ -145,19 +146,21 @@ function fakeRequest(method, body) {
 
 /** A stand-in HTTP response that records what was written. */
 function fakeResponse() {
-  const response = {
+  return {
     status: undefined,
     headers: undefined,
     payload: '',
+    writableEnded: false,
+    destroyed: false,
     writeHead(status, headers) {
-      response.status = status
-      response.headers = headers
+      this.status = status
+      this.headers = headers
     },
     end(payload) {
-      response.payload = payload
+      this.payload = payload
+      this.writableEnded = true
     },
   }
-  return response
 }
 
 /** Call the Settings route and read its JSON answer. */
@@ -199,13 +202,27 @@ await check('the provider stays out of Settings → Models', async () => {
 
 await check('disposal withdraws the route', async () => {
   const credentials = fakeCredentials()
-  const { ctx, disposers } = fakeContext({ credentials })
+  const { ctx, registered, disposers } = fakeContext({ credentials })
   apply(ctx)
+  assert.equal(registered.length, 1)
   const effect = disposers.find((entry) => entry.label === 'dsh-gemini-web: llm route')
   assert.ok(effect !== undefined)
   effect.dispose()
   // The adapter is gone; a later turn cannot reach a disposed route.
-  assert.equal(disposers.some((entry) => entry.label === 'dsh-gemini-web: llm route'), true)
+  assert.equal(registered.length, 0)
+})
+
+await check('disposal stops the session and forgets upstream threads', async () => {
+  const credentials = fakeCredentials()
+  const { ctx, registered, disposers } = fakeContext({ credentials })
+  apply(ctx)
+  const adapter = registered[0].adapter
+  adapter.threads.set('stale', { conv: 'c', resp: 'r', head: '', messages: 1, turns: 1, at: Date.now() })
+  const lifecycle = disposers.find((entry) => entry.label === 'dsh-gemini-web: lifecycle')
+  assert.ok(lifecycle !== undefined, 'the plugin registers a teardown')
+  lifecycle.dispose()
+  // Nothing this plugin started may outlive it — including held upstream threads.
+  assert.equal(adapter.threads.size, 0)
 })
 
 await check('the three models are advertised for the selector', async () => {
@@ -303,6 +320,19 @@ await check('a rejected address is reported against its field', async () => {
   assert.equal(credentials.raw.size, 0)
 })
 
+await check('an address with a path or query is normalized to its origin', async () => {
+  // The site client only ever builds `${origin}/...` URLs, so storing a path or
+  // query would silently drop it or break every request built from it.
+  const credentials = fakeCredentials()
+  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  const answer = await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test/sub', userToken: 'a', password: 'b' })
+  assert.equal(answer.body.base, 'https://example.test')
+  const query = await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test/?x=1', userToken: 'a', password: 'b' })
+  assert.equal(query.body.error, 'base-invalid')
+  assert.equal(credentials.raw.size, 1)
+})
+
 await check('a missing user name is reported, not stored', async () => {
   const credentials = fakeCredentials()
   const { ctx, routes } = fakeContext({ credentials, webServer: {} })
@@ -324,6 +354,19 @@ await check('clearing forgets both secrets', async () => {
   const record = [...credentials.raw.values()][0]
   assert.equal(record.payload.password, '')
   assert.equal(record.payload.userToken, '')
+})
+
+await check('testing an account with no address says it is not configured', async () => {
+  const credentials = fakeCredentials()
+  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test', userToken: 'alice', password: 's3cret' })
+  // Clearing the address is refused, so this is the state an older record could
+  // still hold; `test` must name it rather than attempt a login against "".
+  const answer = await callRoute(routes[0], 'POST', { op: 'test' })
+  assert.equal(answer.body.ok, false)
+  assert.equal(answer.body.error, 'login-failed')
+  assert.equal(answer.body.configured, true)
 })
 
 console.log('route safety')
@@ -359,6 +402,7 @@ await check('a malformed body is refused', async () => {
   const request = {
     method: 'POST',
     url: '/__dsh-gemini-web/api',
+    headers: { 'content-type': 'application/json' },
     on(event, handler) {
       if (event === 'data') handler(Buffer.from('{not json'))
       if (event === 'end') handler()
@@ -367,9 +411,22 @@ await check('a malformed body is refused', async () => {
     resume() {},
   }
   const response = fakeResponse()
-  const handled = routes[0].handler(request, response)
-  await handled
+  await routes[0].handler(request, response)
   assert.equal(response.status, 400)
+})
+
+await check('a non-JSON body is refused before it is parsed', async () => {
+  // A cross-origin form post cannot set a JSON content type without a preflight,
+  // so refusing one closes the CSRF gap on a composition with no connection fence.
+  const credentials = fakeCredentials()
+  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  const request = fakeRequest('POST', { op: 'forget' })
+  request.headers = { 'content-type': 'text/plain' }
+  const response = fakeResponse()
+  await routes[0].handler(request, response)
+  assert.equal(response.status, 415)
+  assert.equal(credentials.raw.size, 0)
 })
 
 await check('an unadmitted request is refused before it is read', async () => {
@@ -397,7 +454,9 @@ await check('the read view carries no password field on a configured machine', a
   const credentials = fakeCredentials()
   const { ctx, routes } = fakeContext({ credentials, webServer: {} })
   apply(ctx)
-  await callRoute(routes[0], 'POST', { op: 'save', userToken: 'alice', password: 's3cret' })
+  const saved = await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test', userToken: 'alice', password: 's3cret' })
+  assert.equal(saved.body.configured, true)
+  assert.equal(saved.body.hasPassword, true)
   const answer = await callRoute(routes[0], 'POST', { op: 'read' })
   const serialized = JSON.stringify(answer.body)
   assert.equal(serialized.includes('s3cret'), false)
@@ -405,3 +464,5 @@ await check('the read view carries no password field on a configured machine', a
 })
 
 console.log(`\n${checks} checks passed`)
+
+globalThis.fetch = realFetch

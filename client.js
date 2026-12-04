@@ -17,8 +17,8 @@ window.__ModuleLoader__.load({
     const NS = 'dsh-gemini-web'
     /** Host route the page calls. Absolute, so a mount prefix cannot move it. */
     const ROUTE = '/__dsh-gemini-web/api'
-    /** Comfortably above the Host's own login budget, so it only fires when stuck. */
-    const CALL_TIMEOUT_MS = 40_000
+    /** Above the Host's own login deadline, so it only fires when the Host is stuck. */
+    const CALL_TIMEOUT_MS = 65_000
     /**
      * This package's own name.
      *
@@ -31,7 +31,6 @@ window.__ModuleLoader__.load({
     const SECTION_ID = PACKAGE_NAME
 
     const zh = {
-      nav: 'Gemini-Web',
       title: 'Gemini-Web',
       intro: '这里的网站地址、用户名和密码只保存在本机凭据库，不随插件分发。',
       accountTitle: '账号',
@@ -42,14 +41,14 @@ window.__ModuleLoader__.load({
       fieldPassword: '密码',
       fieldPasswordHint: '只保存在本机凭据库，保存后不再显示。',
       fieldPasswordKeep: '留空则保留当前密码',
-      fieldPasswordStored: '已保存密码',
-      fieldPasswordMissing: '还没有保存密码',
       save: '保存并连接',
       saving: '连接中…',
       test: '测试连接',
       testing: '连接中…',
       forget: '清除本机账号',
       forgetting: '清除中…',
+      retry: '重试',
+      loading: '加载中…',
       sessionTitle: '会话',
       sessionNone: '还没有建立会话',
       sessionLive: '已连接，正在使用车道 {car}',
@@ -61,7 +60,9 @@ window.__ModuleLoader__.load({
       errBaseInvalid: '网站地址不正确，需要以 http:// 或 https:// 开头',
       errUserRequired: '请填写用户名',
       errPasswordRequired: '请填写密码',
-      errLoginFailed: '连接失败',
+      errLoginFailed: '连接失败：{reason}',
+      errLoginFailedBare: '连接失败',
+      errNotConfigured: '请先填写完整账号',
       errNoCredentials: '本机没有可用的凭据库，账号无法读取或保存',
       errNetwork: '无法连接本机服务',
       errTimeout: '操作超时，请稍后重试',
@@ -70,7 +71,6 @@ window.__ModuleLoader__.load({
     }
 
     const en = {
-      nav: 'Gemini-Web',
       title: 'Gemini-Web',
       intro: 'The site address, user name and password are kept in this machine\'s credential store, not shipped with the plugin.',
       accountTitle: 'Account',
@@ -81,14 +81,14 @@ window.__ModuleLoader__.load({
       fieldPassword: 'Password',
       fieldPasswordHint: 'Stored in this machine\'s credential store; never shown again after saving.',
       fieldPasswordKeep: 'Leave blank to keep the current password',
-      fieldPasswordStored: 'Password saved',
-      fieldPasswordMissing: 'No password saved yet',
       save: 'Save and connect',
       saving: 'Connecting…',
       test: 'Test connection',
       testing: 'Connecting…',
       forget: 'Clear this machine\'s account',
       forgetting: 'Clearing…',
+      retry: 'Retry',
+      loading: 'Loading…',
       sessionTitle: 'Session',
       sessionNone: 'No session yet',
       sessionLive: 'Connected, using car {car}',
@@ -100,7 +100,9 @@ window.__ModuleLoader__.load({
       errBaseInvalid: 'The site address must start with http:// or https://',
       errUserRequired: 'Enter the user name',
       errPasswordRequired: 'Enter the password',
-      errLoginFailed: 'Could not connect',
+      errLoginFailed: 'Could not connect: {reason}',
+      errLoginFailedBare: 'Could not connect',
+      errNotConfigured: 'Fill in the whole account first',
       errNoCredentials: 'No credential store is available on this machine, so the account cannot be read or saved',
       errNetwork: 'Cannot reach the local service',
       errTimeout: 'Timed out, please try again',
@@ -114,11 +116,13 @@ window.__ModuleLoader__.load({
       'base-invalid': 'errBaseInvalid',
       'user-token-required': 'errUserRequired',
       'password-required': 'errPasswordRequired',
-      'login-failed': 'errLoginFailed',
+      'login-failed': 'errLoginFailedBare',
+      'not-configured': 'errNotConfigured',
       'no-credentials': 'errNoCredentials',
       network: 'errNetwork',
       timeout: 'errTimeout',
       forbidden: 'errForbidden',
+      unauthorized: 'errForbidden',
     }
 
     /** Which form field a Host error names, so it can be marked. */
@@ -128,6 +132,9 @@ window.__ModuleLoader__.load({
       'user-token-required': 'userToken',
       'password-required': 'password',
     }
+
+    /** Longest upstream failure sentence the page echoes back. */
+    const REASON_MAX_CHARS = 200
 
     const CSS = `
 .gmw-page { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 760px; color: var(--dsw-alias-label-primary); }
@@ -201,9 +208,14 @@ window.__ModuleLoader__.load({
      * A non-2xx answer carries the Host's own verdict in its body, and that
      * outranks anything inferred from the status, so the body is read first.
      * @param {Record<string, unknown>} body - operation and its input.
+     * @param {AbortSignal} [outer] - cancellation from the page unmounting.
      * @returns {Promise<Record<string, any>>} the parsed answer.
      */
-    async function callHost(body) {
+    async function callHost(body, outer) {
+      const timeout = AbortSignal.timeout(CALL_TIMEOUT_MS)
+      const signal = outer === undefined
+        ? timeout
+        : typeof AbortSignal.any === 'function' ? AbortSignal.any([outer, timeout]) : outer
       let response
       try {
         response = await fetch(ROUTE, {
@@ -211,22 +223,35 @@ window.__ModuleLoader__.load({
           headers: { 'content-type': 'application/json' },
           credentials: 'same-origin',
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+          signal,
         })
       } catch (error) {
         const name = error?.name
-        if (name === 'TimeoutError' || name === 'AbortError') return { ok: false, error: 'timeout' }
+        if (name === 'TimeoutError' || name === 'AbortError') {
+          return { ok: false, error: outer?.aborted === true ? 'cancelled' : 'timeout' }
+        }
         return { ok: false, error: 'network' }
       }
       let parsed
       try {
         parsed = await response.json()
       } catch {
-        return { ok: false, error: response.status === 503 ? 'no-credentials' : 'network' }
+        if (response.status === 503) return { ok: false, error: 'no-credentials' }
+        if (response.status === 401 || response.status === 403) return { ok: false, error: 'forbidden' }
+        return { ok: false, error: 'network' }
       }
       if (parsed === null || typeof parsed !== 'object') return { ok: false, error: 'network' }
       return parsed
     }
+
+    /** Only the fields the page renders are kept; a Host must not fill the page with state. */
+    const pickState = (body) => ({
+      base: typeof body.base === 'string' ? body.base : '',
+      userToken: typeof body.userToken === 'string' ? body.userToken : '',
+      hasPassword: body.hasPassword === true,
+      configured: body.configured === true,
+      session: body.session !== null && typeof body.session === 'object' ? body.session : { live: false },
+    })
 
     /** One labelled text field. */
     function Field({ id, label, hint, error, ...input }) {
@@ -249,7 +274,9 @@ window.__ModuleLoader__.load({
     /** The session card: whether a login is held and until when. */
     function SessionCard({ t, state }) {
       const session = state?.session
-      const live = session?.live === true
+      // A held session that has already passed its expiry is not live, whatever
+      // the Host said when the page last read it.
+      const live = session?.live === true && !(typeof session.expires === 'number' && session.expires <= Date.now())
       return h('div', { className: 'gmw-card' },
         h('div', { className: 'gmw-cardTitle' }, t('sessionTitle')),
         h('div', { className: 'gmw-row' },
@@ -284,19 +311,29 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState(undefined)
       const [notice, setNotice] = React.useState(undefined)
       const [loadFailure, setLoadFailure] = React.useState(undefined)
+      // A ref, not the `busy` state: two clicks land in the same tick, before any
+      // re-render can disable the button, and each would start a full login.
+      const busyRef = React.useRef(false)
+      const loadRef = React.useRef(undefined)
+      const aliveRef = React.useRef(true)
 
       /** Put the Host's answer on the page. */
       const adopt = React.useCallback((body) => {
         if (body?.ok !== true) return false
-        setState(body)
-        setBase(body.base ?? '')
-        setUserToken(body.userToken ?? '')
+        setState(pickState(body))
+        setBase(typeof body.base === 'string' ? body.base : '')
+        setUserToken(typeof body.userToken === 'string' ? body.userToken : '')
         setPassword('')
         return true
       }, [])
 
+      /** Re-read the Host's view of this machine. */
       const load = React.useCallback(async () => {
-        const body = await callHost({ op: 'read' })
+        loadRef.current?.abort()
+        const controller = new AbortController()
+        loadRef.current = controller
+        const body = await callHost({ op: 'read' }, controller.signal)
+        if (!aliveRef.current || body.error === 'cancelled') return
         if (body.ok !== true) {
           setLoadFailure(body.error ?? 'network')
           return
@@ -305,40 +342,75 @@ window.__ModuleLoader__.load({
         adopt(body)
       }, [adopt])
 
-      React.useEffect(() => { void load() }, [load])
+      React.useEffect(() => {
+        aliveRef.current = true
+        void load()
+        // Coming back to the tab is when a background refresh or an expiry has
+        // most likely happened; re-reading is one cheap request.
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          if (busyRef.current) return
+          void load()
+        }
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+        return () => {
+          aliveRef.current = false
+          loadRef.current?.abort()
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+        }
+      }, [load])
 
       /** Run one Host operation with the shared busy/error handling. */
       const run = async (operation, payload, onOk) => {
+        if (busyRef.current) return
+        busyRef.current = true
         setBusy(operation)
         setError(undefined)
         setNotice(undefined)
-        const body = await callHost({ op: operation, ...payload })
-        setBusy(undefined)
-        if (body.ok !== true) {
-          setError(body)
-          return
+        try {
+          const body = await callHost({ op: operation, ...payload })
+          if (!aliveRef.current) return
+          if (body.ok !== true) {
+            // The Host persists the account and drops the session before it tries
+            // to log in, so a failed save still changes this machine's state. Its
+            // answer carries that state; dropping it left the page showing a green
+            // "connected" session and an unreachable "test" button.
+            if (typeof body.configured === 'boolean') {
+              setState(pickState(body))
+              setPassword('')
+            }
+            setError(body)
+            return
+          }
+          adopt(body)
+          onOk?.()
+        } finally {
+          busyRef.current = false
+          if (aliveRef.current) setBusy(undefined)
         }
-        adopt(body)
-        onOk?.()
       }
 
       const submit = (event) => {
         event.preventDefault()
-        // The Host validates too; this only saves a round trip on the obvious.
-        if (userToken.trim().length === 0) { setError({ error: 'user-token-required' }); return }
-        if (password.length === 0 && state?.hasPassword !== true) { setError({ error: 'password-required' }); return }
+        // The Host validates too; this only saves a round trip on the obvious,
+        // in the same order the Host reports them.
+        if (base.trim().length === 0) { setError({ error: 'base-required', field: 'base' }); return }
+        if (!/^https?:\/\//i.test(base.trim())) { setError({ error: 'base-invalid', field: 'base' }); return }
+        if (userToken.trim().length === 0) { setError({ error: 'user-token-required', field: 'userToken' }); return }
+        if (password.length === 0 && state?.hasPassword !== true) { setError({ error: 'password-required', field: 'password' }); return }
         void run('save', { base, userToken, password }, () => setNotice('statusOk'))
       }
 
       const errorText = (body) => {
         if (body === undefined) return undefined
         const key = ERROR_KEY[body.error]
-        const message = key === undefined ? t('errGeneric') : t(key)
         // The Host's own sentence carries the site's reason (a wrong password,
         // a refused car), which is far more useful than a generic line.
-        return body.error === 'login-failed' && typeof body.message === 'string' && body.message.length > 0
-          ? `${message}：${body.message}`
-          : message
+        if (body.error === 'login-failed' && typeof body.message === 'string') {
+          const reason = body.message.replace(/\s+/g, ' ').trim().slice(0, REASON_MAX_CHARS)
+          if (reason.length > 0) return t('errLoginFailed').replace('{reason}', reason)
+        }
+        return key === undefined ? t('errGeneric') : t(key)
       }
       const fieldError = (field) => (error !== undefined && FIELD_OF_CODE[error.error] === field ? errorText(error) : undefined)
       const formError = error === undefined || FIELD_OF_CODE[error.error] !== undefined ? undefined : errorText(error)
@@ -349,18 +421,23 @@ window.__ModuleLoader__.load({
           h('p', { className: 'gmw-error', role: 'alert' }, t(ERROR_KEY[loadFailure] ?? 'errGeneric')),
           h('div', { className: 'gmw-actions' }, h('button', {
             type: 'button', className: 'gmw-btn', onClick: () => { setLoadFailure(undefined); void load() },
-          }, t('test'))),
+          }, t('retry'))),
         )
       }
       if (state === undefined) {
-        return h('div', { className: 'gmw-page' }, h('h1', { className: 'gmw-title' }, t('title')))
+        return h('div', { className: 'gmw-page' },
+          h('h1', { className: 'gmw-title' }, t('title')),
+          h('p', { className: 'gmw-hint', role: 'status' }, t('loading')),
+        )
       }
 
       const configured = state.configured === true
       return h('div', { className: 'gmw-page' },
         h('h1', { className: 'gmw-title' }, t('title')),
         h('p', { className: 'gmw-intro' }, t('intro')),
-        h('form', { className: 'gmw-card', onSubmit: submit },
+        // Native URL validation would fire its own untranslated bubble before the
+        // page's own messages could, so the form is validated here instead.
+        h('form', { className: 'gmw-card', onSubmit: submit, noValidate: true },
           h('div', { className: 'gmw-cardTitle' }, t('accountTitle')),
           h(Field, {
             id: 'gmw-base', label: t('fieldBase'), hint: t('fieldBaseHint'),
@@ -377,7 +454,7 @@ window.__ModuleLoader__.load({
           }),
           h(Field, {
             id: 'gmw-password', label: t('fieldPassword'),
-            hint: configured ? t('fieldPasswordKeep') : t('fieldPasswordHint'),
+            hint: state.hasPassword === true ? t('fieldPasswordKeep') : t('fieldPasswordHint'),
             error: fieldError('password'), type: 'password', value: password, disabled: busy !== undefined,
             autoComplete: 'current-password',
             placeholder: state.hasPassword === true ? '••••••••' : undefined,
@@ -416,7 +493,7 @@ window.__ModuleLoader__.load({
      * already supplies one.
      */
     function PluginSettingsSection({ t }) {
-      return h('div', { className: 'gmw-page' }, h(GeminiWebPage, { t }))
+      return h(GeminiWebPage, { t })
     }
 
     return {

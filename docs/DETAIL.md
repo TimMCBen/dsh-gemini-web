@@ -63,13 +63,8 @@ resolves.
 Hence the adapter extends nothing and imports nothing from the Host: it is a plain
 class with the method set the registry calls, and `GeminiWebError` sets its own
 `code` and `failure` data properties because the runtime's normalization reads
-those rather than the class. That is why `src/failure.mjs` exists.
-
-The one exception is `@deepseek-ai/schemastery`, and it is a **declared
-dependency** in `package.json` rather than something picked up from the profile's
-hoisted `node_modules`. It is needed only for the `Config = z.object({})` export
-that makes the settings namespace exist; relying on hoisting would break the first
-time this is installed where that package is not already present.
+those rather than the class. That is why `src/failure.mjs` exists. The package
+therefore declares **no runtime dependencies at all**.
 
 The site address, user name and password live in **one credential record** —
 `credentialKey('dsh-gemini-web', 'account')` — whose payload also holds the
@@ -96,9 +91,19 @@ The record is read and written only through the credentials seam
 | `forget` | POST | Clear the user name and password |
 
 Guards: admitted through `connection.requestRejection` (Host/Origin fence plus
-browser-session auth) exactly like the Host's own routes; 16 KB body cap; JSON
-only; unknown operations refused; and a **GET may never run a mutating op**, so an
-`<img>` tag cannot rewrite a secret.
+browser-session auth) exactly like the Host's own routes; 16 KB body cap; a 10 s body
+read deadline; a JSON content type required on POST (a cross-origin form post cannot
+set one without a preflight, so this closes the CSRF gap on a composition that mounts
+no `connection` fence); JSON only; unknown operations refused; and a **GET may never
+run a mutating op**, so an `<img>` tag cannot rewrite a secret. A response is only
+written when the client is still connected: a `save` can outlive the page that asked
+for it.
+
+`save` normalizes the account **inside** the credential record's write path, so the
+read it validates against and the write it produces cannot be split by a snapshot
+being persisted in between. The address is stored as its origin: the site client
+only ever builds `${origin}/...` URLs, so a path, query, fragment or embedded
+credentials would be silently dropped.
 
 Saving doubles as the connection test. A page that only stored values would let a
 typo survive until the first chat turn, where the error surfaces far from its
@@ -123,15 +128,25 @@ rebuild once, repeat the identical request. Retrying there is safe because the
 healing happens before anything has been streamed to the user.
 
 `invalidate()` also marks the persisted copy as dead, so the rebuild that follows
-logs in instead of re-adopting the snapshot that was just rejected.
+logs in instead of re-adopting the snapshot that was just rejected. It takes the
+session it is rejecting as an optional second argument: with two concurrent turns
+holding the same dead session, the first one to rebuild must not be undone by the
+second one calling `invalidate()` after the new session is already held.
 
 `rebuild()` is single-flight. The agent loop issues one request at a time, but a
 title generator or a compaction summarizer can run beside a turn, and two
-concurrent logins would mint two cars and two unrelated conversation spaces.
+concurrent logins would mint two cars and two unrelated conversation spaces. A
+build belongs to a generation counter, and a build that finishes after an
+invalidation is discarded rather than published.
+
+`warm()` refreshes in the background once two thirds of the TTL has passed, and it
+**forces** the rebuild: an ordinary rebuild would re-adopt the same persisted
+snapshot, because that snapshot is still inside its TTL, and the refresh would
+never happen.
 
 ## Car (车道) selection
 
-The site's account pool offers many "cars". Two rules matter:
+The site's account pool offers many "cars". Three rules matter:
 
 - **Ultra cars are excluded up front.** A non-Ultra account gets
   `{"code":0,"msg":"您不是Ultra用户..."}` and no cookie, so trying one only costs a
@@ -139,15 +154,29 @@ The site's account pool offers many "cars". Two rules matter:
   ~1.6 s per session build.)
 - **The chosen car is sticky.** A working car is remembered and reused; ranking
   the pool costs a round trip and only happens when no remembered car is left.
+- **A refused car is dropped, and a dead instance is not retried.** If a car that
+  worked before starts refusing, it is forgotten so the next build re-ranks the
+  pool. A car that answers a turn with "temporarily unavailable" (`1061`), a rate
+  limit, or a timeout is treated as a dead **instance**, not a dead request: the
+  turn drops that car and repeats on another one before it ever surfaces to the
+  user — otherwise the same request would be retried against the same dead car
+  and fail identically.
 
 A different car means a different conversation space, so threads minted under the
-previous one are unreachable and history falls back to text replay.
+previous one are unreachable and history falls back to text replay. Any re-entry,
+even onto the same car, mints a new space, so the thread map is cleared whenever a
+session is rebuilt after the first one.
 
 ## Stream translation
 
 One turn is one `StreamGenerate` RPC. The response is `)]}'` followed by blocks
 whose declared lengths are unreliable, so frames are found by scanning to a
-balanced closing bracket, carrying any incomplete tail into the next chunk.
+balanced closing bracket. The scanner keeps its own cursor, depth and string state
+across chunks: rescanning the accumulated buffer from the start on every chunk is
+quadratic, and a long answer arrives as many small chunks.
+
+Steps and answer text each grow monotonically and independently. A frame may carry
+only one of the two, so assigning both together from that frame blanked the other.
 
 The site genuinely streams: thinking titles land seconds before any answer text.
 They become one reasoning block; the answer becomes a text block. Block indices
@@ -162,11 +191,17 @@ sentence.
 
 1. **No tool protocol.** `tools` is bridged: the prompt head asks for one strict
    JSON envelope, and the settled answer is parsed back into tool calls. The
-   envelope is recognized *before* any held-back text is emitted, so it can never
-   leak as prose. (Verified by test — this was a real bug.)
+   envelope is cut out by a balanced-brace scanner, so a nested `arguments` object
+   is not truncated at its first inner `}`. A JSON object is only treated as a call
+   when it names an **offered** tool *and* carries an object `arguments`; that is
+   what keeps an answer quoting `{"name":"read_file"}` as an example from being
+   executed as a call and swallowing the whole answer. Every tool result of a step
+   is sent, not only the last one, and an envelope recognized after a text block
+   has already opened still closes that block before the calls are emitted.
 2. **Canned apology.** The site sometimes returns "I encountered an error…" in
    place of a real answer. It is transient, so it is repeated up to twice while
-   nothing has been shown.
+   nothing has been shown. Only a *short* answer carrying the phrase counts; a long
+   technical answer that merely discusses an error is not re-run.
 3. **First 40 characters held back.** Both the envelope and the apology are
    recognizable from the first characters, so text streams only once it is
    plainly prose.
@@ -188,18 +223,41 @@ US$99.99/month dialog and the mode never changes), so no model is invented for i
 
 ## Timeouts
 
-- Session calls (login, car, tokens, upload): 20 s whole-request deadline, 4
-  tries on transport/5xx. A stalled connect used to freeze a session build.
+- Session calls (login, car, tokens, upload): 20 s whole-request deadline, 3 tries
+  on transport/5xx for login and car ranking, 2 for the rest. A stalled connect
+  used to freeze a session build. A 5xx body is cancelled before the retry so the
+  keep-alive connection returns to the pool instead of leaking.
 - `StreamGenerate`: 25 s **header** deadline only, plus a 45 s body idle
-  deadline. A whole-request deadline would kill real multi-minute answers.
+  deadline. A whole-request deadline would kill real multi-minute answers. It is
+  sent with a single try: repeating a stateful RPC is the caller's job, and two
+  independent retry layers multiplied one fault into twelve requests and minutes of
+  apparent hang.
+- The Settings page waits 65 s for a login; the Host's own deadline is 55 s, so the
+  page reports the failure instead of the Host dropping the connection under it.
+- Request bodies on the Settings route are read with a 10 s deadline, so a slow
+  client cannot hold a connection open.
+- A cancelled request (the user stopping a turn) is never retried and never drops
+  the held session: it is a cancellation, not a failure.
+
+## HTTP status classification
+
+`StreamGenerate` checks its status before reading frames. `401`/`403` become `AUTH`
+so the turn heals the session once and repeats; `429` becomes `RATE_LIMIT`
+(retryable); any other non-2xx becomes `UNKNOWN` and is not retried. Reported as
+`EMPTY_RESPONSE`, an expired cookie looked like the model saying nothing.
+
+Cookie jars are merged by cookie **name**, keeping the newer value. Concatenating
+them sent a renewed session cookie twice in one header, and the site reads the
+first — the stale one.
 
 ## Retry policy
 
 `providerRetryPolicy` asks for `maxRetries: 2` over
 `EMPTY_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT` with a 600 ms→8 s backoff.
 Two retries is measured: observed flakes recovered on the first repetition.
-The apology retry and the session heal live above this policy because neither is
-visible to it (one is a successful stream, the other happens before any yield).
+The apology retry, the car switch and the session heal live above this policy
+because none is visible to it (one is a successful stream, the other two happen
+before any yield).
 
 The backoff fields are returned **flat** (`initialDelayMs`, `maxDelayMs`,
 `jitterRatio` beside `mode`/`maxRetries`), not nested under `backoff`. A config file's
@@ -223,12 +281,15 @@ a restart — the history is replayed as text, and an image cannot be replayed a
 its bytes have to be uploaded again or the model sees a conversation with no pictures
 in it. Getting this wrong is what produced "I see no image" about a photo pasted
 several turns earlier, while the same picture worked after switching to another
-provider.
+provider. The replayed window is the same slice the text transcript covers, so a
+picture that rolled out of the transcript is not uploaded again.
+
+Reads and uploads run at most four at a time. An upload that is refused with
+`401`/`403` classifies as `AUTH`, so it takes part in the same session heal as the
+turn itself instead of failing the turn outright.
 
 The images travel as images. No line is added to the prompt counting them, and none
-describes them: the harness would be talking to the model in the user's voice. A
-`read_image` tool result is the one exception, because its image is the subject of
-the step.
+describes them: the harness would be talking to the model in the user's voice.
 
 Reading is `attachments.readImage(ref)`, which answers `{ ref, data }` — the media
 type lives on the nested `ref`. Reading it off the top level yields `undefined`, the
@@ -248,6 +309,19 @@ every one of those must be implemented here. A missing `imageRequestPricing` thr
 token), and `imageRequestTarget` returns the image unchanged, which is what the base
 class default does.
 
+`clearThreads()` is not part of that contract, but the Host calls it: a rebuilt
+session, a saved account and a cleared account all invalidate every upstream
+conversation, and a thread left in the map would answer with the old context.
+
+## Thread identity
+
+A thread is keyed by a SHA-256 digest of the first user message's full text plus its
+first attachment id. A prefix of that text was the old key, and two unrelated chats
+that opened with the same boilerplate shared one upstream conversation. The entry
+also records how many messages the request had when the thread answered: a shorter
+request means the conversation was rewound or forked, so the thread is dropped
+rather than continued.
+
 ## Known limits
 
 - **Not an official Gemini API.** The site is a third-party account pool; its
@@ -260,12 +334,8 @@ class default does.
   `shortcut: body reads are not resumable, upgrade by persisting the frame offset and re-issuing with a resume token if the site ever offers one.`
 - **A replayed history re-uploads every image it covers**, so a very long
   image-heavy conversation pays that upload again after a restart. The replay itself
-  is capped at the newest 40 messages.
+  is capped at the newest 40 messages, and the re-upload follows the same window.
   `shortcut: the replay window bounds the re-upload, upgrade by persisting the upstream thread ids across restarts.`
-- **Only the current step's images are sent.** An image already in a live upstream
-  thread needs no resending, so it is not resent; a replayed history over a rebuilt
-  thread carries placeholder text where an earlier image was.
-  `shortcut: only the current step's images reach the model, upgrade by re-uploading every image in a replayed history.`
 - **Token counts are estimates.** The site reports none, so usage is derived from
   character counts to keep the meter populated without pretending to measure.
 - **Snapshots expire after 20 h**, comfortably inside the cookie's own day, so a

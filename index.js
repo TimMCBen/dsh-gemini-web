@@ -17,7 +17,7 @@
  */
 
 import { GeminiWebAdapter } from './src/adapter.mjs'
-import { SessionManager } from './src/session.mjs'
+import { credHash, SessionManager } from './src/session.mjs'
 
 export const name = 'dsh-gemini-web'
 // `attachments` is here because the image path reads through it: without it the
@@ -40,6 +40,17 @@ const RECORD_ID = 'account'
 /** Largest request body this route buffers, in bytes. */
 const BODY_LIMIT = 16 * 1024
 
+/** How long a request body may take to arrive before it is refused. */
+const BODY_TIMEOUT_MS = 10_000
+
+/**
+ * Deadline for a login the Settings page waits on.
+ *
+ * Longer than the 65 s the page waits, so the page times out first and reports a
+ * message instead of the Host dropping the connection under it.
+ */
+const LOGIN_DEADLINE_MS = 55_000
+
 /**
  * Site address when the account names none — that is, not configured yet.
  *
@@ -52,9 +63,6 @@ const DEFAULT_BASE = ''
 /** The site's car family for this product. */
 const DEFAULT_CAR_TYPE = 'gemini'
 
-/** How long a stored session is trusted; matches the site cookie's own lifetime. */
-const SESSION_LIFETIME_MS = 20 * 60 * 60 * 1000
-
 /**
  * Read a bounded JSON request body.
  * @param {import('node:http').IncomingMessage} request - the request.
@@ -65,14 +73,17 @@ function readJsonBody(request) {
     const chunks = []
     let size = 0
     let settled = false
+    const timer = setTimeout(() => fail(Object.assign(new Error('body-timeout'), { code: 'body-timeout' })), BODY_TIMEOUT_MS)
     const settle = (callback, value) => {
       if (settled) return
       settled = true
+      clearTimeout(timer)
       chunks.length = 0
       callback(value)
     }
     const fail = (error) => settle(reject, error)
     request.on('data', (chunk) => {
+      if (settled) return
       size += chunk.length
       if (size > BODY_LIMIT) {
         // Drain the rest so an oversized upload cannot hold this connection open.
@@ -109,11 +120,15 @@ function readJsonBody(request) {
 
 /**
  * Write one JSON response.
+ *
+ * A long `save` can outlive the page that asked for it, so a client that has
+ * already gone is not an error worth writing to.
  * @param {import('node:http').ServerResponse} response - the response.
  * @param {number} status - HTTP status.
  * @param {unknown} body - JSON payload.
  */
 function respond(response, status, body) {
+  if (response.writableEnded === true || response.destroyed === true) return
   const payload = JSON.stringify(body)
   response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -199,6 +214,23 @@ function isSnapshot(value) {
 }
 
 /**
+ * Whether a snapshot still describes exactly this account.
+ *
+ * The password is compared through its digest, because a stored session built
+ * with a password that has since been changed is another login, not this one.
+ * @param {any} snapshot - the candidate snapshot.
+ * @param {ReturnType<typeof readDocument>} document - the configured account.
+ * @returns {boolean} whether the snapshot belongs to this account.
+ */
+function snapshotMatches(snapshot, document) {
+  return snapshot !== undefined
+    && snapshot.base === document.base
+    && snapshot.userToken === document.userToken
+    && snapshot.carType === document.carType
+    && snapshot.credHash === credHash(document.password)
+}
+
+/**
  * The browser-safe view: what the page may know about this machine's account.
  *
  * The password never crosses this boundary. The user name is returned only so
@@ -240,14 +272,18 @@ function normalizeAccount(input, current) {
     return { error: 'base-invalid', field: 'base' }
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return { error: 'base-invalid', field: 'base' }
+  // A path, query, fragment, or embedded credentials would be parsed away by the
+  // site client, which only ever builds `${origin}/...` URLs. Store the origin.
+  if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+    return { error: 'base-invalid', field: 'base' }
+  }
+  const origin = url.origin
   // A changed account or origin invalidates the held session: it belongs to the
   // previous login, and reusing it would answer as the wrong user.
-  const sameAccount = base.replace(/\/+$/, '') === current.base
-    && userToken === current.userToken
-    && password === current.password
+  const sameAccount = origin === current.base && userToken === current.userToken && password === current.password
   return {
     document: {
-      base: base.replace(/\/+$/, ''),
+      base: origin,
       userToken,
       password,
       carType: current.carType,
@@ -265,28 +301,32 @@ function normalizeAccount(input, current) {
 export function apply(ctx) {
   const log = (message) => ctx.logger?.warn?.(`[dsh-gemini-web] ${message}`)
   let warnedNoCredentials = false
+  /** Cancels this plugin's in-flight network work when the fibre is disposed. */
+  const lifecycle = new AbortController()
+  /** @type {GeminiWebAdapter | undefined} */
+  let adapter
 
-  /** Read the stored document, or an empty one when no seam is mounted. */
+  /** Cached document: the session manager reads it on nearly every turn. */
+  let cached
   const readAccount = async () => {
+    if (cached !== undefined) return cached
     const seam = credentialsOf(ctx)
     if (seam === undefined) return undefined
-    return readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
+    cached = readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
+    return cached
   }
 
   /** Apply one mutation inside the seam's exclusive write path. */
   const updateAccount = async (mutate) => {
     const seam = credentialsOf(ctx)
     if (seam === undefined) throw Object.assign(new Error('no credential store'), { code: 'no-credentials' })
-    let declined
     const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async (record) => {
       const document = mutate(readDocument(record))
-      if (document === undefined) {
-        declined = true
-        return undefined
-      }
+      if (document === undefined) return undefined
       return { kind: 'grant', payload: document }
     })
-    return declined === true ? undefined : readDocument(next)
+    cached = undefined
+    return next === undefined ? undefined : readDocument(next)
   }
 
   const sessions = new SessionManager({
@@ -305,11 +345,17 @@ export function apply(ctx) {
     writeSnapshot: async (snapshot) => {
       await updateAccount((current) => ({
         ...current,
-        // Only persist a session that still describes the configured account.
-        ...snapshot.base === current.base && snapshot.userToken === current.userToken ? { snapshot } : {},
+        // Only persist a session that still describes the configured account: a
+        // password changed while the login was in flight must not be overwritten.
+        ...snapshotMatches(snapshot, current) ? { snapshot } : {},
       }))
     },
-    onRebuild: () => log('session rebuilt; upstream conversations will be replayed as text'),
+    onRebuild: () => {
+      // A rebuilt session means a new upstream conversation space: every thread
+      // minted under the old one is unreachable.
+      adapter?.clearThreads()
+      log('session rebuilt; upstream conversations will be replayed as text')
+    },
     log,
   })
 
@@ -349,15 +395,24 @@ export function apply(ctx) {
   // so listing it in that page would offer a row that cannot be configured and
   // imply this plugin is set up the way the others are. The composer's model
   // selector reads the live route directly, so nothing else is affected.
+  adapter = new GeminiWebAdapter({
+    sessions,
+    readAccount,
+    readImage,
+  })
   ctx.effect(
-    () => ctx.llm.registerAdapter([PROVIDER], new GeminiWebAdapter({
-      sessions,
-      readAccount: async () => readAccount(),
-      readImage,
-      log,
-    })),
+    () => ctx.llm.registerAdapter([PROVIDER], /** @type {GeminiWebAdapter} */ (adapter)),
     'dsh-gemini-web: llm route',
   )
+  ctx.effect(() => () => {
+    // Nothing this plugin started may outlive it: a half-finished login would
+    // otherwise write a snapshot for an unloaded plugin, and a held session would
+    // keep its cookies in memory.
+    lifecycle.abort(new Error('plugin disposed'))
+    sessions.dispose()
+    adapter?.clearThreads()
+    cached = undefined
+  }, 'dsh-gemini-web: lifecycle')
 
   /**
    * Admit one request, or answer it.
@@ -388,9 +443,17 @@ export function apply(ctx) {
   }
 
   /**
+   * Rebuild the site session within one page request's deadline.
+   * @returns {Promise<void>} resolves once a session is held.
+   */
+  const reconnect = () => sessions.rebuild({
+    force: true,
+    signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(LOGIN_DEADLINE_MS)]),
+  })
+
+  /**
    * The page's operations. `read` is a mount read; `save` writes the account;
-   * `forget` clears it; `test` proves the credentials work before saving;
-   * `session` rebuilds the site session on demand.
+   * `forget` clears it; `test` proves the credentials work.
    */
   const operations = {
     async read() {
@@ -399,16 +462,20 @@ export function apply(ctx) {
       return { ok: true, ...publicState(document, sessions.status()) }
     },
     async save(input) {
-      const current = await readAccount()
-      if (current === undefined) return { ok: false, error: 'no-credentials' }
-      const outcome = normalizeAccount(input, current)
-      if (outcome.error !== undefined) return { ok: false, error: outcome.error, field: outcome.field }
-      const written = await updateAccount(() => outcome.document)
+      // Normalizing inside the write path keeps the read and the write atomic: a
+      // snapshot written between them would otherwise be dropped or resurrected.
+      let outcome
+      const written = await updateAccount((current) => {
+        outcome = normalizeAccount(input, current)
+        return outcome.error === undefined ? outcome.document : undefined
+      })
+      if (outcome?.error !== undefined) return { ok: false, error: outcome.error, field: outcome.field }
       // A saved account is proven by using it: the page learns immediately
       // whether the address or the password is wrong.
       sessions.invalidate('account saved')
+      adapter?.clearThreads()
       try {
-        await sessions.rebuild()
+        await reconnect()
         return { ok: true, ...publicState(written, sessions.status()) }
       } catch (error) {
         return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(written, sessions.status()) }
@@ -423,15 +490,19 @@ export function apply(ctx) {
         language: current.language,
       }))
       sessions.invalidate('account cleared')
+      adapter?.clearThreads()
       return { ok: true, ...publicState(written, sessions.status()) }
     },
     async test() {
       const current = await readAccount()
       if (current === undefined) return { ok: false, error: 'no-credentials' }
-      if (current.userToken.length === 0 || current.password.length === 0) return { ok: false, error: 'not-configured' }
+      if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
+        return { ok: false, error: 'not-configured' }
+      }
       sessions.invalidate('connection test')
+      adapter?.clearThreads()
       try {
-        await sessions.rebuild()
+        await reconnect()
         return { ok: true, ...publicState(current, sessions.status()) }
       } catch (error) {
         return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status()) }
@@ -459,6 +530,14 @@ export function apply(ctx) {
     }
     let input
     if (method === 'POST') {
+      // A form post from another origin would need a CORS preflight to reach this
+      // with a JSON content type; refusing a non-JSON body closes that gap on a
+      // composition that mounts no `connection` fence.
+      const contentType = String(request.headers?.['content-type'] ?? '')
+      if (!contentType.toLowerCase().includes('application/json')) {
+        respond(response, 415, { ok: false, error: 'unsupported-media-type' })
+        return
+      }
       try {
         input = await readJsonBody(request)
       } catch (error) {
@@ -503,8 +582,8 @@ export function apply(ctx) {
     )
   })
 
-  // Warm the session at startup so the first turn does not pay for it. A
-  // machine with no account configured simply has nothing to warm.
+  // Warm the session at startup so the first turn does not pay for it. A machine
+  // with no account configured simply has nothing to warm.
   void (async () => {
     try {
       const document = await readAccount()
@@ -512,12 +591,10 @@ export function apply(ctx) {
         || document.base.length === 0
         || document.userToken.length === 0
         || document.password.length === 0) return
-      await sessions.rebuild()
+      await sessions.rebuild({ signal: lifecycle.signal })
       log(`ready on car ${sessions.status().car ?? 'unknown'}`)
     } catch (error) {
       log(`warm-up skipped: ${error?.message ?? 'unknown'}`)
     }
   })()
 }
-
-export { SESSION_LIFETIME_MS }

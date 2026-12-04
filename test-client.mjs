@@ -21,7 +21,7 @@ const check = async (name, run) => {
 }
 
 /**
- * A minimal React: createElement plus the three hooks the page uses.
+ * A minimal React: createElement plus the hooks the page uses.
  *
  * State and effects survive across renders the way a real component's do; only
  * the hook cursor resets. `render()` re-renders while state settles, and
@@ -31,7 +31,6 @@ function makeReact() {
   let hooks = []
   let index = 0
   let dirty = false
-  let mounted = false
   const api = {
     createElement(type, props, ...children) {
       const { key, ...rest } = props ?? {}
@@ -58,6 +57,11 @@ function makeReact() {
         }
       }
       return [slot.value, set]
+    },
+    useRef(initial) {
+      const at = index++
+      if (!(at in hooks)) hooks[at] = { kind: 'ref', value: { current: initial } }
+      return hooks[at].value
     },
     useCallback(fn) {
       const at = index++
@@ -88,14 +92,10 @@ function makeReact() {
     // Bound the loop: a page that never settles is a bug, not a slow render.
     for (let count = 0; dirty && count < 8; count++) tree = pass(component, props)
     if (dirty) throw new Error('page did not settle after 8 renders')
-    mounted = true
     return tree
   }
   /** Render once more, after an async effect's state has landed. */
-  api.flush = (component, props) => {
-    if (!mounted) return api.render(component, props)
-    return api.render(component, props)
-  }
+  api.flush = (component, props) => api.render(component, props)
   return api
 }
 
@@ -138,18 +138,6 @@ function elements(node, found = [], expandFunctions = false) {
 }
 
 /**
- * Render a function component found in a tree.
- *
- * The fake React does not recursively render children, so a component that
- * appears in the tree as a function has to be invoked by the test to see what
- * it produces.
- */
-function expand(node, find, props) {
-  const match = elements(node).find((element) => element.type === find)
-  if (match === undefined) throw new Error('component not found in tree')
-  return match.type({ ...match.props, ...props })
-}
-/**
  * Every `input` in a tree, expanding function components on the way.
  *
  * The page builds its fields through a `Field` component, so the inputs exist
@@ -171,6 +159,23 @@ function collectInputs(node, found = []) {
   return found
 }
 
+/** Every button in a tree, expanding function components on the way. */
+function collectButtons(node, found = []) {
+  if (node === null || node === undefined || node === false) return found
+  if (Array.isArray(node)) {
+    for (const child of node) collectButtons(child, found)
+    return found
+  }
+  if (typeof node !== 'object' || node.props === undefined) return found
+  if (typeof node.type === 'function') {
+    collectButtons(node.type(node.props), found)
+    return found
+  }
+  if (node.type === 'button') found.push(node)
+  collectButtons(node.props.children, found)
+  return found
+}
+
 /** Load the client module the way the shell does, against a given React. */
 function loadClient(react = makeReact()) {
   const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
@@ -180,7 +185,6 @@ function loadClient(react = makeReact()) {
       load({ id, factory }) {
         loaded = { id, module: factory((name) => {
           if (name === 'react') return react
-          if (name === 'react-dom') return { createPortal: (element) => element }
           throw new Error(`unexpected require(${name})`)
         }) }
       },
@@ -189,6 +193,9 @@ function loadClient(react = makeReact()) {
   // The shell defines this global; the module body registers itself through it.
   globalThis.window = window
   globalThis.document = {
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
     createElement: () => ({ setAttribute() {}, remove() {}, textContent: '' }),
     head: { appendChild() {} },
     documentElement: { appendChild() {} },
@@ -198,9 +205,21 @@ function loadClient(react = makeReact()) {
   return { id: loaded.id, module: loaded.module, React: react }
 }
 
-/** Mount the page with a stubbed Host. */
-function mount(body, React) {
-  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => body })
+/** A stub Host: each request is answered by `answer`, and every call is recorded. */
+function hostStub(answer, React) {
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    const reply = await answer(body, calls.length)
+    return { ok: reply.status === undefined || reply.status < 400, status: reply.status ?? 200, json: async () => reply.body }
+  }
+  return { calls, loadClient: () => loadClient(React) }
+}
+
+/** Mount the page against a Host stub. */
+function mount(answer, React = makeReact()) {
+  const host = hostStub(answer, React)
   const registered = []
   const applied = []
   const ctx = {
@@ -225,26 +244,18 @@ function mount(body, React) {
   }
   // The module must be loaded with the same React instance that renders it, or
   // its hooks land on a different runtime than the tree.
-  loadClient(React).module.apply(ctx)
+  host.loadClient().module.apply(ctx)
   const page = registered.find((entry) => entry.name === 'plugins.bundle.config')
-  // `form` is always undefined for a bundle config page, and `view` is 'page'.
   const props = () => ({ t: ctx.locale.bind(), view: 'page' })
-  /**
-   * The page component inside the registered section.
-   *
-   * The registered entry is a thin wrapper around the page; the fake React renders
-   * one component deep, so the wrapper's own element is invoked here and the page
-   * it returns is what the tests drive.
-   */
-  const inner = (() => {
-    const tree = page.component(props())
-    const found = elements(tree).find((element) => typeof element.type === 'function')
-    if (found === undefined) throw new Error('the config page rendered no component')
-    return found.type
-  })()
+  /** The page component inside the registered section wrapper. */
+  const tree = page.component(props())
+  const found = elements(tree).find((element) => typeof element.type === 'function')
+  if (found === undefined) throw new Error('the config page rendered no component')
+  const inner = found.type
   return {
     page: inner,
     registered,
+    calls: host.calls,
     /** Render, let the mount read settle, then render what the user sees. */
     mount: async () => {
       React.render(inner, props())
@@ -252,7 +263,31 @@ function mount(body, React) {
       await new Promise((resolve) => setTimeout(resolve, 0))
       return React.flush(inner, props())
     },
+    /** Run an async interaction, then render what the user sees. */
+    settle: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      return React.flush(inner, props())
+    },
+    props,
   }
+}
+
+/** The field with the given id, expanded to its `<input>`. */
+function inputOf(tree, id) {
+  const input = collectInputs(tree).find((element) => element.props.id === id)
+  assert.ok(input !== undefined, `the ${id} field is rendered`)
+  return input
+}
+
+/** A configured machine's read answer. */
+const configured = {
+  ok: true,
+  base: 'https://gemini.example.test',
+  userToken: 'alice',
+  hasPassword: true,
+  configured: true,
+  language: 'zh-CN',
+  session: { live: true, car: 'pro-1469', since: Date.now(), expires: Date.now() + 3_600_000 },
 }
 
 console.log('module shape')
@@ -265,7 +300,7 @@ await check('the module loads and declares the shell dependencies it needs', asy
 })
 
 await check('it registers its config page on its own plugin card', async () => {
-  const mounted = mount({ ok: true, configured: false, base: 'https://gemini.example.test', userToken: '', hasPassword: false, session: { live: false } }, makeReact())
+  const mounted = mount(() => ({ body: { ok: true, configured: false, base: '', userToken: '', hasPassword: false, session: { live: false } } }))
   // Plugin configuration lives on the plugin's own card, so nothing may add a row
   // to the application settings sidebar.
   assert.equal(mounted.registered.filter((entry) => entry.name === 'settings.section').length, 0)
@@ -277,7 +312,7 @@ await check('it registers its config page on its own plugin card', async () => {
 })
 
 await check('it adds nothing to Settings → Models', async () => {
-  const mounted = mount({ ok: true, configured: false, base: 'https://gemini.example.test', userToken: '', hasPassword: false, session: { live: false } }, makeReact())
+  const mounted = mount(() => ({ body: { ok: true, configured: false, base: '', userToken: '', hasPassword: false, session: { live: false } } }))
   // The provider is configured on the plugin's own page; that page's rows cannot
   // express a third-party account, so no seat there may be claimed.
   assert.equal(mounted.registered.filter((entry) => entry.name === 'settings.models.provider-card').length, 0)
@@ -286,11 +321,8 @@ await check('it adds nothing to Settings → Models', async () => {
 console.log('render')
 
 await check('an unconfigured machine renders the three account fields', async () => {
-  const React = makeReact()
-  const mounted = mount({ ok: true, configured: false, base: 'https://gemini.example.test', userToken: '', hasPassword: false, language: 'zh-CN', session: { live: false } }, React)
+  const mounted = mount(() => ({ body: { ok: true, configured: false, base: 'https://gemini.example.test', userToken: '', hasPassword: false, language: 'zh-CN', session: { live: false } } }))
   const tree = await mounted.mount()
-  // The form is a host element, so its field components are already expanded
-  // into inputs; nothing else needs invoking.
   const form = elements(tree).find((element) => element.type === 'form')
   assert.ok(form !== undefined)
   const inputs = collectInputs(form)
@@ -298,17 +330,17 @@ await check('an unconfigured machine renders the three account fields', async ()
   // reply language follows the interface, and the session runs itself.
   assert.equal(inputs.length, 3)
   assert.deepEqual(inputs.map((element) => element.props.type), ['url', 'text', 'password'])
-  const password = inputs.find((element) => element.props.type === 'password')
-  assert.ok(password !== undefined)
   assert.ok(texts(tree).join(' ').includes('Gemini-Web'))
   // The address is whatever the Host reported; the field is prefilled from it so
   // editing only the user name does not require retyping the address.
   assert.equal(inputs[0].props.value, 'https://gemini.example.test')
+  // Native validation would fire an untranslated bubble before the page's own
+  // messages; the form validates in the page instead.
+  assert.equal(form.props.noValidate, true)
 })
 
 await check('an unconfigured machine shows an empty address, not a built-in one', async () => {
-  const React = makeReact()
-  const mounted = mount({ ok: true, configured: false, base: '', userToken: '', hasPassword: false, language: 'zh-CN', session: { live: false } }, React)
+  const mounted = mount(() => ({ body: { ok: true, configured: false, base: '', userToken: '', hasPassword: false, language: 'zh-CN', session: { live: false } } }))
   const tree = await mounted.mount()
   const inputs = collectInputs(elements(tree).find((element) => element.type === 'form'))
   // The package ships no endpoint, so nothing may be prefilled here.
@@ -317,39 +349,55 @@ await check('an unconfigured machine shows an empty address, not a built-in one'
 })
 
 await check('no password value is ever rendered back', async () => {
-  const React = makeReact()
-  const mounted = mount({ ok: true, configured: true, base: 'https://gemini.example.test', userToken: 'alice', hasPassword: true, language: 'zh-CN', session: { live: false } }, React)
+  // The Host's answer is given a password field here: if the page ever read one,
+  // this test fails. The old version mocked a response without the secret, so its
+  // assertion was true whatever the page did.
+  const mounted = mount(() => ({ body: { ...configured, password: 's3cret' } }))
   const tree = await mounted.mount()
-  const password = elements(tree).find((element) => element.props?.type === 'password')
-  // Configured means a secret is stored; it must arrive as a placeholder
-  // marker, never as a value the page could echo.
-  assert.equal(password.props.value, '')
   assert.equal(JSON.stringify(tree).includes('s3cret'), false)
+  const password = inputOf(tree, 'gmw-password')
+  assert.equal(password.props.value, '')
+  // A configured machine marks the stored secret with a placeholder instead.
+  assert.equal(password.props.placeholder, '••••••••')
 })
 
 await check('a live session shows its car and expiry', async () => {
-  const React = makeReact()
   const expires = Date.now() + 3_600_000
-  const mounted = mount({
-    ok: true, configured: true, base: 'https://gemini.example.test', userToken: 'alice',
-    hasPassword: true, language: 'zh-CN', session: { live: true, car: 'pro-1469', since: Date.now(), expires },
-  }, React)
-  const shown = texts(await mounted.mount()).join(' ')
+  const mounted = mount(() => ({ body: { ...configured, session: { live: true, car: 'pro-1469', since: Date.now(), expires } } }))
+  const tree = await mounted.mount()
+  const shown = texts(tree).join(' ')
   assert.ok(shown.includes('pro-1469'))
+  // The expiry is shown as a local date, not as a raw timestamp.
+  assert.ok(shown.includes(new Date(expires).toLocaleString()))
+})
+
+await check('a session past its expiry is not shown as live', async () => {
+  // A held session outlives the page that read it; a green dot on a dead login
+  // sends the user to the chat instead of to this page.
+  const mounted = mount(() => ({ body: { ...configured, session: { live: true, car: 'pro-1469', since: 1, expires: Date.now() - 1000 } } }))
+  const tree = await mounted.mount()
+  const shown = texts(tree).join(' ')
+  assert.ok(shown.includes('还没有建立会话'))
+  assert.ok(!shown.includes('已连接'))
 })
 
 await check('the save button is present and labelled', async () => {
-  const React = makeReact()
-  const mounted = mount({ ok: true, configured: false, base: 'https://x.test', userToken: '', hasPassword: false, language: 'zh-CN', session: { live: false } }, React)
-  const buttons = elements(await mounted.mount()).filter((element) => element.type === 'button')
-  const labels = buttons.map((element) => texts(element).join(''))
-  assert.ok(labels.some((label) => label.length > 0))
+  const mounted = mount(() => ({ body: { ok: true, configured: false, base: 'https://x.test', userToken: '', hasPassword: false, language: 'zh-CN', session: { live: false } } }))
+  const buttons = collectButtons(await mounted.mount())
   assert.ok(buttons.some((element) => element.props.type === 'submit'))
 })
 
-await check('an unreachable Host renders a retry instead of a blank page', async () => {
+await check('the first frame shows a loading line, not a blank page', async () => {
+  // A slow Host used to render only the title, which reads as a broken page.
   const React = makeReact()
+  const mounted = mount(() => ({ body: configured }), React)
+  const tree = React.render(mounted.page, mounted.props())
+  assert.ok(texts(tree).join(' ').includes('加载中'))
+})
+
+await check('an unreachable Host renders a retry instead of a blank page', async () => {
   globalThis.fetch = async () => { throw Object.assign(new Error('down'), { name: 'TypeError' }) }
+  const React = makeReact()
   const registered = []
   const applied = []
   const ctx = {
@@ -376,13 +424,189 @@ await check('an unreachable Host renders a retry instead of a blank page', async
   const shown = texts(tree).join(' ')
   // "Cannot reach the local service", not an empty page.
   assert.ok(shown.includes('无法连接本机服务'))
-  assert.ok(elements(tree).some((element) => element.type === 'button'))
+  const retry = collectButtons(tree)[0]
+  assert.equal(texts(retry).join(''), '重试')
+})
+
+console.log('interaction')
+
+await check('an empty address is reported before anything is sent', async () => {
+  const mounted = mount(() => ({ body: { ok: true, configured: false, base: '', userToken: '', hasPassword: false, session: { live: false } } }))
+  const tree = await mounted.mount()
+  const form = elements(tree).find((element) => element.type === 'form')
+  const calls = mounted.calls.length
+  form.props.onSubmit({ preventDefault() {} })
+  const after = await mounted.settle()
+  // Validation happens in the page, in the same order the Host reports it.
+  assert.equal(mounted.calls.length, calls)
+  assert.ok(texts(after).join(' ').includes('请填写网站地址'))
+})
+
+await check('a non-http address is reported without a round trip', async () => {
+  const mounted = mount(() => ({ body: { ok: true, configured: false, base: '', userToken: 'alice', hasPassword: true, session: { live: false } } }))
+  let tree = await mounted.mount()
+  inputOf(tree, 'gmw-base').props.onChange({ target: { value: 'ftp://nope' } })
+  tree = await mounted.settle()
+  const calls = mounted.calls.length
+  elements(tree).find((element) => element.type === 'form').props.onSubmit({ preventDefault() {} })
+  const after = await mounted.settle()
+  assert.equal(mounted.calls.length, calls)
+  assert.ok(texts(after).join(' ').includes('网站地址不正确'))
+})
+
+await check('a failed save adopts the Host state it comes with', async () => {
+  // The Host writes the account and drops the session before it tries to log in,
+  // so a rejected login still changes this machine. Dropping that answer left the
+  // page showing a green session and hiding the clear/test buttons.
+  let read = { ok: true, configured: false, base: '', userToken: '', hasPassword: false, session: { live: false } }
+  const mounted = mount((body) => {
+    if (body.op === 'read') return { body: read }
+    return {
+      body: {
+        ok: false,
+        error: 'login-failed',
+        message: 'login rejected: wrong password',
+        configured: true,
+        base: 'https://gemini.example.test',
+        userToken: 'alice',
+        hasPassword: true,
+        session: { live: false },
+      },
+    }
+  })
+  let tree = await mounted.mount()
+  inputOf(tree, 'gmw-base').props.onChange({ target: { value: 'https://gemini.example.test' } })
+  inputOf(tree, 'gmw-user').props.onChange({ target: { value: 'alice' } })
+  inputOf(tree, 'gmw-password').props.onChange({ target: { value: 's3cret' } })
+  tree = await mounted.settle()
+  await elements(tree).find((element) => element.type === 'form').props.onSubmit({ preventDefault() {} })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  tree = await mounted.settle()
+  const shown = texts(tree).join(' ')
+  // The site's own reason reaches the user, and the new state is on the page.
+  assert.ok(shown.includes('连接失败'))
+  assert.ok(shown.includes('wrong password'))
+  // The stored secret is no longer in the form.
+  assert.equal(inputOf(tree, 'gmw-password').props.value, '')
+  // The Host's state is adopted, so the clear button is offered now.
+  assert.ok(collectButtons(tree).some((element) => texts(element).join('') === '清除本机账号'))
+})
+
+await check('a successful save clears the password field and shows the notice', async () => {
+  const mounted = mount((body) => {
+    if (body.op === 'save') return { body: configured }
+    return { body: { ok: true, configured: false, base: '', userToken: '', hasPassword: false, session: { live: false } } }
+  })
+  let tree = await mounted.mount()
+  inputOf(tree, 'gmw-base').props.onChange({ target: { value: 'https://gemini.example.test' } })
+  inputOf(tree, 'gmw-user').props.onChange({ target: { value: 'alice' } })
+  inputOf(tree, 'gmw-password').props.onChange({ target: { value: 's3cret' } })
+  tree = await mounted.settle()
+  await elements(tree).find((element) => element.type === 'form').props.onSubmit({ preventDefault() {} })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  tree = await mounted.settle()
+  const shown = texts(tree).join(' ')
+  assert.ok(shown.includes('连接正常'))
+  assert.equal(inputOf(tree, 'gmw-password').props.value, '')
+  // The wire body carried the password the user typed.
+  const save = mounted.calls.find((call) => call.op === 'save')
+  assert.equal(save.password, 's3cret')
+})
+
+await check('the test button reconnects with the stored account', async () => {
+  const mounted = mount((body) => {
+    if (body.op === 'test') return { body: configured }
+    return { body: configured }
+  })
+  const tree = await mounted.mount()
+  const test = collectButtons(tree).find((element) => texts(element).join('') === '测试连接')
+  assert.ok(test !== undefined)
+  await test.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const after = await mounted.settle()
+  assert.ok(mounted.calls.some((call) => call.op === 'test'))
+  assert.ok(texts(after).join(' ').includes('连接正常'))
+})
+
+await check('clearing the account shows the cleared state', async () => {
+  const mounted = mount((body) => {
+    if (body.op === 'forget') {
+      return { body: { ok: true, configured: false, base: 'https://gemini.example.test', userToken: '', hasPassword: false, session: { live: false } } }
+    }
+    return { body: configured }
+  })
+  const tree = await mounted.mount()
+  const forget = collectButtons(tree).find((element) => texts(element).join('') === '清除本机账号')
+  assert.ok(forget !== undefined)
+  await forget.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const after = await mounted.settle()
+  // No password is stored any more, so the field is back to its first-time hint.
+  assert.equal(inputOf(after, 'gmw-password').props.placeholder, undefined)
+  assert.ok(mounted.calls.some((call) => call.op === 'forget'))
+})
+
+await check('a second click while a login is in flight starts nothing', async () => {
+  // Two clicks land in the same tick, before any re-render can disable the
+  // button; each used to start a full login.
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let saves = 0
+  const mounted = mount(async (body) => {
+    if (body.op !== 'save') return { body: configured }
+    saves++
+    await gate
+    return { body: configured }
+  })
+  let tree = await mounted.mount()
+  inputOf(tree, 'gmw-base').props.onChange({ target: { value: 'https://gemini.example.test' } })
+  inputOf(tree, 'gmw-user').props.onChange({ target: { value: 'alice' } })
+  inputOf(tree, 'gmw-password').props.onChange({ target: { value: 's3cret' } })
+  tree = await mounted.settle()
+  const submit = elements(tree).find((element) => element.type === 'form').props.onSubmit
+  submit({ preventDefault() {} })
+  submit({ preventDefault() {} })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(saves, 1)
+  release()
+  await mounted.settle()
+})
+
+await check('a 401 without a JSON body is reported as refused, not unreachable', async () => {
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 401,
+    json: async () => { throw new Error('not json') },
+  })
+  const React = makeReact()
+  const registered = []
+  const applied = []
+  const ctx = {
+    locale: {
+      register: (ns, dictionaries) => applied.push({ ns, dictionaries }),
+      bind: () => (key) => applied[0].dictionaries.zh[key] ?? key,
+    },
+    slots: {
+      inject: (name, run) => run(),
+      register: (definition, component) => { registered.push({ name: definition.name, definition, component }) },
+    },
+    effect: (factory) => { factory() },
+  }
+  loadClient(React).module.apply(ctx)
+  const section = registered.find((entry) => entry.name === 'plugins.bundle.config').component
+  const props = { t: ctx.locale.bind(), view: 'page' }
+  const page = elements(section(props)).find((element) => typeof element.type === 'function').type
+  React.render(page, props)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const tree = React.flush(page, props)
+  // "The local service refused the request" — not "cannot reach the local service".
+  assert.ok(texts(tree).join(' ').includes('本机服务拒绝了这个请求'))
 })
 
 console.log('locales')
 
 await check('both dictionaries carry the same keys', async () => {
-  const { module, React } = loadClient()
+  const { module } = loadClient()
   module.apply({
     locale: { register: (_ns, dictionaries) => { globalThis.__dicts = dictionaries }, bind: () => (key) => key },
     slots: { inject: (name, run) => run(), register: () => {} },

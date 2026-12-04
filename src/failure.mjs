@@ -20,10 +20,12 @@ export const CODES = {
   CONFIG: 'MISSING_CREDENTIAL',
   /** The site refused the configured account. */
   AUTH: 'AUTH',
-  /** The account has no usable car left. */
-  NO_CAR: 'SERVER',
   /** The site answered, but with nothing usable. */
   EMPTY: 'EMPTY_RESPONSE',
+  /** The site throttled the request. */
+  RATE_LIMIT: 'RATE_LIMIT',
+  /** The request timed out waiting for the site. */
+  TIMEOUT: 'TIMEOUT',
   /** The site stopped talking mid-answer. */
   TRANSPORT: 'TRANSPORT',
   /** The site's own quota stop. */
@@ -32,6 +34,8 @@ export const CODES = {
   SERVER: 'SERVER',
   UNKNOWN: 'UNKNOWN',
 }
+
+const VALID_CODES = new Set(Object.values(CODES))
 
 /**
  * The error this plugin raises.
@@ -66,6 +70,6 @@ export class GeminiWebError extends Error {
 export function asFailure(error, fallback = CODES.UNKNOWN) {
   if (error instanceof GeminiWebError) return error
   const message = error?.message ?? 'Gemini-Web request failed'
-  const code = typeof error?.code === 'string' && Object.values(CODES).includes(error.code) ? error.code : fallback
+  const code = typeof error?.code === 'string' && VALID_CODES.has(error.code) ? error.code : fallback
   return new GeminiWebError(message, code, { cause: error, retryable: error?.retryable === true })
 }

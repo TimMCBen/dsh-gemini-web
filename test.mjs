@@ -8,7 +8,11 @@ import assert from 'node:assert/strict'
 
 import { GeminiWebAdapter } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
-import { buildInner, isRetryable, modeOf, levelOf, usableCars } from './src/site.mjs'
+import { credHash, SessionManager } from './src/session.mjs'
+import { buildInner, isRetryable, mergeCookies, modeOf, levelOf, usableCars } from './src/site.mjs'
+
+/** The real fetch, restored when the suite ends so a later tool sees no stub. */
+const realFetch = globalThis.fetch
 
 let checks = 0
 const check = async (name, run) => {
@@ -26,37 +30,47 @@ const check = async (name, run) => {
 const framesOf = async (turns, options = {}) => {
   const seen = []
   const queue = turns.map((pieces) => [...pieces])
-  globalThis.fetch = async () => {
-    const pieces = queue.length > 1 ? queue.shift() : queue[0]
-    return {
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      body: {
-        getReader: () => ({
-          async read() {
-            const value = pieces.shift()
-            // A piece is either raw bytes (to test a split frame) or text.
-            return value === undefined
-              ? { done: true, value: undefined }
-              : { done: false, value: typeof value === 'string' ? new TextEncoder().encode(value) : value }
-          },
-          async cancel() {},
-        }),
-      },
-    }
-  }
+  globalThis.fetch = async () => upstreamResponse(queue.shift() ?? [])
   const adapter = new GeminiWebAdapter({
-    sessions: { ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }), warm() {}, invalidate() {} },
+    sessions: options.sessions ?? {
+      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+      rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      discardCar() {},
+    },
     readAccount: async () => ({}),
     readImage: options.readImage ?? (async () => undefined),
   })
   const messages = options.messages ?? [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]
-  for await (const chunk of adapter.generate({ model: 'gemini-neon', tools: options.tools, messages })) {
+  for await (const chunk of adapter.generate({ model: 'gemini-neon', tools: options.tools, messages, signal: options.signal })) {
     seen.push(chunk)
   }
   return seen
 }
+
+/** One mocked upstream response from a list of body pieces. */
+const upstreamResponse = (pieces) => ({
+  ok: true,
+  status: 200,
+  headers: new Headers(),
+  text: async () => '',
+  body: {
+    getReader: () => ({
+      async read() {
+        const value = pieces.shift()
+        // A piece is either raw bytes (to test a split frame) or text.
+        return value === undefined
+          ? { done: true, value: undefined }
+          : { done: false, value: typeof value === 'string' ? new TextEncoder().encode(value) : value }
+      },
+      async cancel() {},
+    }),
+  },
+})
+
+/** One upstream frame carrying an error code, the way the site reports a dead car. */
+const errorFrame = (code, message) => `)]}'\n\n[["wrb.fr",null,null,null,null,[${code}],${JSON.stringify(`BardErrorInfo[${code},"${message}"]`)}]]\n`
 
 const frameWith = (answer, steps = []) => {
   const candidate = []
@@ -124,6 +138,167 @@ await check('prose is never mistaken for a call', async () => {
   assert.equal(text, 'Here is a normal answer, with no tools involved at all.')
 })
 
+await check('a nested arguments object is not truncated at its inner brace', async () => {
+  // The envelope used to be cut out with a non-greedy regex, which stopped at the
+  // first `}` inside `arguments` and left an unparseable fragment, so the call
+  // silently became prose.
+  const answer = '{"tool_calls":[{"name":"run","arguments":{"cmd":{"a":[1,{"b":"}"}]}}}]}'
+  const chunks = await framesOf([[frameWith(answer)]], { tools: [{ name: 'run' }] })
+  assert.equal(chunks.filter((chunk) => chunk.type === 'text-delta').length, 0)
+  const call = chunks.find((chunk) => chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+  assert.equal(call.block.name, 'run')
+  assert.deepEqual(JSON.parse(call.block.arguments), { cmd: { a: [1, { b: '}' }] } })
+})
+
+await check('an answer quoting a tool name is still prose', async () => {
+  // Requiring an arguments object is what keeps a documented example from being
+  // executed as a call and swallowing the whole answer.
+  const chunks = await framesOf([[frameWith('Set the config to {"name":"read_file"} to enable it.')]], { tools: [{ name: 'read_file' }] })
+  const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.ok(text.includes('Set the config to'))
+  assert.equal(chunks.some((chunk) => chunk.block?.type === 'tool-call'), false)
+})
+
+await check('stringified arguments arrive as an object string, not a quoted blob', async () => {
+  const answer = '{"tool_calls":[{"name":"run","arguments":"{\\"path\\":\\"a.txt\\"}"}]}'
+  const chunks = await framesOf([[frameWith(answer)]], { tools: [{ name: 'run' }] })
+  const call = chunks.find((chunk) => chunk.type === 'block-end' && chunk.block.type === 'tool-call')
+  assert.deepEqual(JSON.parse(call.block.arguments), { path: 'a.txt' })
+})
+
+console.log('streaming')
+
+await check('a long answer quoting an error phrase is not retried', async () => {
+  // The apology guard used to match any answer that merely mentioned the phrase,
+  // re-running a normal technical answer twice and appending the copies.
+  const answer = `Diagnosing this is straightforward. You are encountering an error in the parser because ${'the tokenizer sees an odd byte and stops early. '.repeat(12)}`
+  const chunks = await framesOf([[frameWith(answer)]])
+  const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(text, answer)
+})
+
+await check('steps and text each grow monotonically, never clearing the other', async () => {
+  // A frame that carries only a longer answer used to reset the step list (and a
+  // frame carrying only steps reset the text) because both were assigned together.
+  const partial = (text, steps) => {
+    const candidate = []
+    if (text !== undefined) candidate[1] = [text]
+    if (steps !== undefined) candidate[37] = [null, steps.map((step) => [step])]
+    const data = []
+    data[4] = [candidate]
+    return `)]}'\n\n[["wrb.fr",null,${JSON.stringify(JSON.stringify(data))}]]\n`
+  }
+  const chunks = await framesOf([[
+    partial('first part of the answer, long enough to stream', ['Step one']),
+    partial('first part of the answer, long enough to stream and then some', undefined),
+    partial(undefined, ['Step one', 'Step two']),
+  ]])
+  const reasoning = chunks.filter((chunk) => chunk.type === 'reasoning-delta').map((chunk) => chunk.text).join('')
+  const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(reasoning, 'Step one\n\nStep two')
+  assert.equal(text, 'first part of the answer, long enough to stream and then some')
+})
+
+await check('a cancelled turn stops without retrying or dropping the session', async () => {
+  let fetches = 0
+  const invalidated = []
+  globalThis.fetch = async () => {
+    fetches++
+    throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+  }
+  const controller = new AbortController()
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate: (reason) => invalidated.push(reason),
+      rebuild: async () => ({}),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  controller.abort()
+  await assert.rejects(async () => {
+    for await (const _ of adapter.generate({
+      model: 'gemini-neon',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      signal: controller.signal,
+    })) { /* drain */ }
+  })
+  // A cancelled request is not a failure: repeating it wastes the user's turn and
+  // dropping the session forces a fresh login for no reason.
+  assert.equal(fetches, 0)
+  assert.deepEqual(invalidated, [])
+})
+
+await check('an http 401 is classified as auth, not an empty answer', async () => {
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 401,
+    headers: new Headers(),
+    text: async () => 'unauthorized',
+    body: { cancel: async () => {} },
+  })
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+      rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  let code
+  try {
+    for await (const _ of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) { /* drain */ }
+  } catch (error) {
+    code = error.code
+  }
+  // A cookie that expired must reach the caller as AUTH so the turn can heal the
+  // session; reported as EMPTY_RESPONSE it looked like the model said nothing.
+  assert.equal(code, CODES.AUTH)
+})
+
+console.log('car healing')
+
+await check('a car reported unavailable is switched, not surfaced', async () => {
+  // The car the turn was bound to answering "temporarily unavailable" is a failure
+  // of that instance, not of the request: the turn must move to another car.
+  const discarded = []
+  const invalidated = []
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return calls === 1 ? upstreamResponse([errorFrame(1061, 'this car is unavailable')]) : upstreamResponse([frameWith('the answer from the other car, long enough')])
+  }
+  const cars = ['car-a', 'car-b']
+  let held = 'car-a'
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: held, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => {
+        held = 'car-b'
+        return { base: 'https://x', carId: held, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
+      },
+      warm() {},
+      invalidate: (reason) => invalidated.push(reason),
+      discardCar: (carId) => discarded.push(carId),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) chunks.push(chunk)
+  const text = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join('')
+  assert.equal(text, 'the answer from the other car, long enough')
+  // The failing car is forgotten so the next build re-ranks instead of retrying it.
+  assert.deepEqual(discarded, ['car-a'])
+  assert.ok(invalidated.length >= 1)
+})
+
 console.log('car ranking')
 
 await check('Ultra, stopped and clearing cars are excluded', () => {
@@ -142,6 +317,202 @@ await check('the fullest car is offered first', () => {
     { carID: 'high', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 90 }, weekly: { remaining_percent: 95 } } },
   ]
   assert.deepEqual(usableCars(cars).map((car) => car.carID), ['high', 'low'])
+})
+
+console.log('session manager')
+
+/** An account whose login, car list, car entry and shell all answer offline. */
+const fakeSite = () => {
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    const address = String(url)
+    seen.push({ url: address, body: init?.body })
+    const cookies = () => new Headers({ 'set-cookie': 'SID=fresh; Path=/' })
+    if (address.includes('/frontend-api/login')) {
+      return { ok: true, status: 200, headers: cookies(), text: async () => JSON.stringify({ code: 1 }), body: null }
+    }
+    if (address.includes('/frontend-api/geminiCarpage')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ data: { list: [{ carID: 'car-1', status: 1, clears_in_usage: 0, isUltra: false }] } }),
+        body: null,
+      }
+    }
+    if (address.includes('/auth/loginSession')) {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ code: 1, data: '/app' }), body: null }
+    }
+    // The app shell carries the three page tokens.
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => '{"SNlM0e":"at-1","FdrFJe":"fsid-1","cfb2h":"bl-1"}',
+      body: null,
+    }
+  }
+  return seen
+}
+
+/** One SessionManager over a fake site, with a settable stored snapshot. */
+const fakeSession = (options = {}) => {
+  const state = { document: options.document, written: [] }
+  const manager = new SessionManager({
+    readAccount: async () => state.document,
+    writeSnapshot: async (snapshot) => { state.written.push(snapshot) },
+    onRebuild: options.onRebuild,
+    log() {},
+  })
+  return { manager, state }
+}
+
+await check('a warm session is adopted with no network call', async () => {
+  const seen = fakeSite()
+  const document = {
+    base: 'https://x', userToken: 'alice', password: 'pw', carType: 'gemini', language: 'zh-CN',
+    snapshot: {
+      base: 'https://x', userToken: 'alice', carType: 'gemini',
+      credHash: credHash('pw'),
+      carId: 'car-9', cookies: ['SID=a'], tokens: { at: 'a', fsid: 'f', bl: 'b' }, at: Date.now(),
+    },
+  }
+  const { manager } = fakeSession({ document })
+  const session = await manager.ensure()
+  assert.equal(session.carId, 'car-9')
+  // The whole point: a restart pays nothing and rebuilds nothing.
+  assert.equal(seen.length, 0)
+})
+
+await check('a login is built once and then held', async () => {
+  const seen = fakeSite()
+  const { manager } = fakeSession({
+    document: { base: 'https://x', userToken: 'alice', password: 'pw', carType: 'gemini', language: 'zh-CN' },
+  })
+  const first = await manager.ensure()
+  const second = await manager.ensure()
+  assert.equal(first, second)
+  // login + car list + car entry + shell, once.
+  assert.equal(seen.filter((entry) => entry.url.includes('/frontend-api/login')).length, 1)
+})
+
+await check('warm() forces a fresh login instead of re-adopting the old snapshot', async () => {
+  // Without `force`, the rebuild adopted the very snapshot it was meant to
+  // replace — it was still inside its TTL — so the background refresh never
+  // happened and the session expired mid-turn 20 h later.
+  const seen = fakeSite()
+  const snapshot = {
+    base: 'https://x', userToken: 'alice', carType: 'gemini', credHash: credHash('pw'),
+    carId: 'car-9', cookies: ['SID=a'], tokens: { at: 'a', fsid: 'f', bl: 'b' },
+    // Two thirds of the TTL has passed: `warm` is armed.
+    at: Date.now() - 14 * 60 * 60 * 1000,
+  }
+  const { manager, state } = fakeSession({
+    document: { base: 'https://x', userToken: 'alice', password: 'pw', carType: 'gemini', language: 'zh-CN', snapshot },
+  })
+  await manager.ensure()
+  assert.equal(seen.length, 0, 'the snapshot was adopted first')
+  manager.warm(true)
+  // The refresh runs in the background; give it a turn of the loop.
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.ok(seen.some((entry) => entry.url.includes('/frontend-api/login')), 'the refresh logged in')
+  assert.ok(state.written.length > 0, 'the refreshed session was persisted')
+  assert.ok(manager.status().since > snapshot.at, 'the held session is the new one')
+})
+
+await check('an invalidation of another session does not drop the held one', async () => {
+  // Two concurrent turns can hold the same dead session. The first rebuilds; the
+  // second's late invalidate() must not destroy the session that just replaced it.
+  fakeSite()
+  const { manager } = fakeSession({
+    document: { base: 'https://x', userToken: 'alice', password: 'pw', carType: 'gemini', language: 'zh-CN' },
+  })
+  const first = await manager.ensure()
+  manager.invalidate('this one', first)
+  const second = await manager.ensure()
+  assert.notEqual(first, second)
+  // A late report about the *previous* session must be ignored.
+  manager.invalidate('late report', first)
+  assert.equal(manager.status().live, true, 'the new session survived the late invalidate')
+  assert.equal(await manager.ensure(), second)
+})
+
+await check('a changed password discards the stored session', async () => {
+  const snapshot = {
+    base: 'https://x', userToken: 'alice', carType: 'gemini', credHash: credHash('old-pw'),
+    carId: 'car-9', cookies: ['SID=a'], tokens: { at: 'a', fsid: 'f', bl: 'b' }, at: Date.now(),
+  }
+  let fetches = 0
+  globalThis.fetch = async () => {
+    fetches++
+    throw Object.assign(new Error('offline'), { name: 'TypeError' })
+  }
+  const { manager } = fakeSession({
+    document: { base: 'https://x', userToken: 'alice', password: 'new-pw', carType: 'gemini', language: 'zh-CN', snapshot },
+  })
+  await assert.rejects(() => manager.ensure())
+  // The snapshot belongs to the old password, so it must not be adopted: that
+  // session answers as someone who no longer has that password.
+  assert.ok(fetches > 0, 'the changed account forced a login')
+})
+
+await check('a dropped car is skipped by the next build, even when it ranks first', async () => {
+  // Quota ranking hands the dead instance back when it happens to have the most
+  // room left, so "forget the memory" alone was not enough: the turn retried the
+  // same unavailable car and the error reached the user.
+  const listed = [
+    { carID: 'car-1', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 99 } } },
+    { carID: 'car-2', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 50 } } },
+  ]
+  const entered = []
+  globalThis.fetch = async (url, init) => {
+    const address = String(url)
+    if (address.includes('/frontend-api/login')) {
+      return { ok: true, status: 200, headers: new Headers({ 'set-cookie': 'SID=x; Path=/' }), text: async () => '{"code":1}', body: null }
+    }
+    if (address.includes('/frontend-api/geminiCarpage')) {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ data: { list: listed } }), body: null }
+    }
+    if (address.includes('/auth/loginSession')) {
+      entered.push(new URL(address).searchParams.get('carid'))
+      return { ok: true, status: 200, headers: new Headers(), text: async () => '{"code":1,"data":"/app"}', body: null }
+    }
+    return { ok: true, status: 200, headers: new Headers(), text: async () => '{"SNlM0e":"a","FdrFJe":"f","cfb2h":"b"}', body: null }
+  }
+  const { manager } = fakeSession({
+    document: { base: 'https://x', userToken: 'alice', password: 'pw', carType: 'gemini', language: 'zh-CN' },
+  })
+  const first = await manager.ensure()
+  assert.equal(first.carId, 'car-1', 'the fullest car was used first')
+  // That car answers "temporarily unavailable" mid-turn: the adapter drops it.
+  manager.invalidate('car unavailable', first)
+  manager.discardCar('car-1')
+  const second = await manager.ensure()
+  assert.equal(second.carId, 'car-2', 'the dead car was not handed back')
+  assert.deepEqual(entered, ['car-1', 'car-2'])
+})
+
+await check('dispose() cancels in-flight work and forgets the session', async () => {
+  const { manager } = fakeSession({
+    document: { base: 'https://x', userToken: 'alice', password: 'pw', carType: 'gemini', language: 'zh-CN' },
+  })
+  fakeSite()
+  await manager.ensure()
+  manager.dispose()
+  assert.equal(manager.status().live, false)
+  await assert.rejects(() => manager.ensure())
+})
+
+console.log('cookie jar')
+
+await check('a refreshed cookie replaces its old value instead of being sent twice', () => {
+  // The jar used to be concatenated, so a renewed session cookie travelled twice
+  // in one header — the site reads the first, which is the stale one.
+  const merged = mergeCookies(['SID=old; Path=/', 'NID=n'], ['SID=new; Path=/'])
+  // The stale value is gone and the fresh one is there; order does not matter.
+  assert.deepEqual(merged.sort(), ['NID=n', 'SID=new'])
+  assert.equal(mergeCookies([], []).length, 0)
+  assert.deepEqual(mergeCookies(['A=1'], ['B=2']), ['A=1', 'B=2'])
 })
 
 console.log('failure boundary')
@@ -382,4 +753,109 @@ await check('a replayed history re-uploads its images, without narrating them', 
   assert.ok(!decoded.includes('另附'), 'the prompt added no attachment bookkeeping')
 })
 
+await check('every parallel tool result reaches the prompt', async () => {
+  // Only the last tool result used to be sent, so a step that called two tools in
+  // parallel answered from one of them and silently lost the other.
+  const sent = await sentBodies({
+    readImage: async () => undefined,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'check both files' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{"path":"a.txt"}' },
+          { type: 'tool-call', id: 'c2', name: 'read_file', arguments: '{"path":"b.txt"}' },
+        ],
+      },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'A-CONTENT' }] },
+      { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'B-CONTENT' }] },
+    ],
+  })
+  const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
+  const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
+  assert.ok(decoded.includes('A-CONTENT'), 'the first tool result reached the prompt')
+  assert.ok(decoded.includes('B-CONTENT'), 'the second tool result reached the prompt')
+})
+
+await check('every new user line of a step reaches the prompt', async () => {
+  // A step can carry a reminder and the real question; only the last one was sent,
+  // which silently dropped the question.
+  const sent = await sentBodies({
+    readImage: async () => undefined,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'REMINDER-LINE' }] },
+      { role: 'user', content: [{ type: 'text', text: 'REAL-QUESTION' }] },
+    ],
+  })
+  const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
+  const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
+  assert.ok(decoded.includes('REMINDER-LINE'))
+  assert.ok(decoded.includes('REAL-QUESTION'))
+})
+
+await check('a replayed history keeps the tool exchanges as short lines', async () => {
+  // A restart drops the thread, so the only memory of the tool work is the replay.
+  // Dropping it made the model repeat calls whose results it had just produced.
+  const long = 'x'.repeat(4000)
+  const sent = await sentBodies({
+    readImage: async () => undefined,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'read it' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{"path":"a.txt"}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: long }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+      { role: 'user', content: [{ type: 'text', text: 'and now' }] },
+    ],
+  })
+  const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
+  const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
+  assert.ok(decoded.includes('read_file'), 'the past call is in the transcript')
+  // Truncated: a replayed tool result is context, not the whole file again.
+  assert.ok(decoded.length < 3000, `the replay stayed bounded, was ${decoded.length} characters`)
+})
+
+await check('the adapter exposes a way to forget upstream threads', async () => {
+  // A rebuilt session mints a new conversation space; a thread from the old one is
+  // unreachable, and keeping it answered with the pre-rebuild context.
+  const subject = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  subject.threads.set('k', { conv: 'c', resp: 'r', head: '', messages: 1, turns: 1, at: Date.now() })
+  subject.clearThreads()
+  assert.equal(subject.threads.size, 0)
+})
+
+await check('two conversations with the same opening line get different keys', async () => {
+  const subject = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const opening = 'You are a helpful assistant. Please help me with this task.'
+  const a = subject.threadKey([{ role: 'user', content: [{ type: 'text', text: opening }] }])
+  const b = subject.threadKey([{ role: 'user', content: [{ type: 'text', text: `${opening} And more.` }] }])
+  // The key used to be a 400-character prefix of the first message, so two chats
+  // with a shared preamble shared one upstream thread and leaked context.
+  assert.notEqual(a, b)
+  assert.equal(subject.threadKey([{ role: 'user', content: [{ type: 'text', text: opening }] }]), a)
+})
+
+await check('a rewound conversation does not continue the old thread', async () => {
+  const subject = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const key = subject.threadKey([{ role: 'user', content: [{ type: 'text', text: 'hi' }] }])
+  subject.threads.set(key, { conv: 'c', resp: 'r', head: '', messages: 5, turns: 1, at: Date.now() })
+  // Fewer messages than the thread answered means the conversation was rewound or
+  // forked; continuing upstream would answer a different chat.
+  assert.equal(subject.threadOf(key, '', 2), undefined)
+})
+
 console.log(`\n${checks} checks passed`)
+
+globalThis.fetch = realFetch
+

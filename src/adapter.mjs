@@ -5,8 +5,8 @@
  * no OpenAI-shaped hop. One turn is one batchexecute RPC whose frames are
  * translated into the Harness stream vocabulary as they arrive.
  *
- * The adapter imports nothing. A bundle installed from GitHub resolves no
- * `@deepseek-ai/*` package, and the published copies are different module
+ * The adapter imports no `@deepseek-ai/*` package. A bundle installed from
+ * GitHub resolves none of them, and the published copies are different module
  * instances than the running Host's, so the Harness `LlmAdapter` base class
  * cannot be extended and its `LlmError` cannot be constructed here. What the
  * runtime actually requires is the method set and a failure carrying an own
@@ -19,12 +19,16 @@
  *     answer streams as a separate text block.
  *   - There is no tool protocol. Tools are bridged by asking for one strict
  *     JSON envelope in the prompt head and parsing it back out of the answer.
- *   - The site sometimes answers a real request with a canned apology. It is
- *     transient (the identical request recovers it), so the answer's first
- *     characters are held back and an apology is repeated instead of shown.
+ *   - The site sometimes answers a real request with a canned apology, or
+ *     reports the car it is bound to as temporarily unavailable. Both are
+ *     transient and car-shaped: the turn is repeated, and a failing car is
+ *     dropped so the next attempt re-ranks the pool instead of retrying the
+ *     same dead instance.
  *
  * @module dsh-gemini-web/adapter
  */
+
+import { createHash } from 'node:crypto'
 
 import { CODES, GeminiWebError, asFailure } from './failure.mjs'
 import { buildInner, levelOf, modeOf, streamTurn, uploadImage } from './site.mjs'
@@ -48,6 +52,7 @@ const APOLOGY_RETRIES = 2
 
 /** How many upstream turns one thread serves before history is replayed instead. */
 const MAX_THREAD_TURNS = 40
+
 /**
  * Messages replayed into a prompt when there is no upstream thread.
  *
@@ -58,8 +63,23 @@ const MAX_THREAD_TURNS = 40
  */
 const REPLAY_TURNS = 40
 
-/** The site's canned apology, returned in place of a real answer. */
+/** How many attachment reads/uploads run at once. */
+const IO_CONCURRENCY = 4
+
+/** How much of a replayed tool result is kept in the transcript. */
+const REPLAY_TOOL_CHARS = 1000
+
+/**
+ * The site's canned apology, returned in place of a real answer.
+ *
+ * The phrase alone is not proof: an ordinary technical answer may quote it. What
+ * makes the answer canned is that it is *short* and starts with it, so every
+ * caller pairs this with a length guard instead of re-running long answers.
+ */
 const CANNED_APOLOGY = /encountering an error|encountered an error|having a hard time fulfilling/i
+
+/** A canned apology is a short refusal, never a long answer that quotes one. */
+const APOLOGY_MAX_CHARS = 300
 
 /** An answer that begins as a tool envelope must never stream as prose. */
 const ENVELOPE_START = /^\s*(?:\{|```)/
@@ -90,6 +110,38 @@ function textOf(message) {
   return content.map((block) => (block?.type === 'text' ? block.text : '')).join('')
 }
 
+/** How many image blocks a message carries. */
+function imageCountOf(message) {
+  return Array.isArray(message?.content)
+    ? message.content.filter((block) => block?.type === 'image').length
+    : 0
+}
+
+/**
+ * Whether an answer is the site's canned apology.
+ *
+ * Short and phrase-carrying: the identical request recovers it, but an ordinary
+ * answer that merely discusses an error phrase is not worth three attempts.
+ * @param {string} text - the settled answer.
+ * @returns {boolean} whether it should be repeated.
+ */
+function isApology(text) {
+  return text.length <= APOLOGY_MAX_CHARS && CANNED_APOLOGY.test(text)
+}
+
+/** Map an array through an async function with a bounded number of workers. */
+async function mapLimit(items, limit, run) {  const results = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await run(items[index], index)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
+}
+
 /**
  * The tools preamble.
  *
@@ -117,6 +169,61 @@ function toolsPreamble(tools) {
 }
 
 /**
+ * The messages the model has not answered yet: everything after the last
+ * assistant turn.
+ *
+ * One definition, used by the prompt and the image collection, so a tool
+ * result is either described *and* uploaded or neither.
+ * @param {readonly object[]} messages - the request history.
+ * @returns {readonly object[]} the new input of this step.
+ */
+function freshOf(messages) {
+  return messages.slice(messages.findLastIndex((message) => message.role === 'assistant') + 1)
+}
+
+/**
+ * The earlier exchanges a prompt replays as text, newest last.
+ *
+ * Bounded, because a long conversation would otherwise re-send everything on
+ * every turn after a restart. The same slice feeds the image collection, so the
+ * pictures sent match the transcript that mentions them.
+ * @param {readonly object[]} messages - the request history.
+ * @returns {readonly object[]} the replayed messages.
+ */
+function replayOf(messages) {
+  const fresh = new Set(freshOf(messages))
+  return messages
+    .filter((message) => message.role !== 'system' && message.role !== 'tool')
+    .filter((message) => !fresh.has(message) && textOf(message) !== '')
+    .slice(-REPLAY_TURNS)
+}
+
+/** One replayed message as one line of transcript. */
+function transcriptLine(message) {
+  const text = textOf(message)
+  const images = imageCountOf(message)
+  const picture = images === 0 ? '' : ` [${images} image${images === 1 ? '' : 's'}]`
+  return `${message.role === 'assistant' ? 'Assistant' : 'User'}: ${text}${picture}`
+}
+
+/** A past tool exchange, compressed to a short transcript line. */
+function toolTranscript(messages) {
+  const lines = []
+  for (const message of messages) {
+    if (message.role === 'tool') {
+      const text = textOf(message).slice(0, REPLAY_TOOL_CHARS)
+      if (text !== '') lines.push(`Tool result${message.toolCallId === undefined ? '' : ` (${message.toolCallId})`}: ${text}`)
+      continue
+    }
+    for (const block of Array.isArray(message.content) ? message.content : []) {
+      if (block?.type !== 'tool-call') continue
+      lines.push(`Assistant called ${block.name}(${String(block.arguments ?? '{}')})`)
+    }
+  }
+  return lines
+}
+
+/**
  * The prompt for one turn.
  *
  * A live upstream thread already holds every earlier turn, so history is
@@ -130,48 +237,82 @@ function promptOf(messages, head, threaded) {
   const fresh = freshOf(messages)
   const rest = fresh.filter((message) => message.role !== 'system' && message.role !== 'tool')
   const results = fresh.filter((message) => message.role === 'tool')
-  const last = rest[rest.length - 1]
-  const current = last === undefined ? '' : textOf(last)
+  // Every new user line of this step, not only the last one: a step can carry a
+  // reminder and a real question, and dropping the earlier one lost the question.
+  const current = rest.map(textOf).filter((text) => text !== '').join('\n\n')
   let body = current
   if (!threaded) {
-    // No upstream thread — a fresh session, or one this process never adopted after
-    // a restart — so the model has no history at all, and all of it must be replayed
-    // as text. It has to come from the whole request, not just this step's messages:
-    // this step's slice holds one line, which is how a restarted session looked
-    // empty to the model.
-    // Bounded, because a long conversation would otherwise re-send everything on
-    // every turn after a restart: the newest lines are the ones that matter.
-    const earlier = messages
-      .filter((message) => message.role !== 'system' && message.role !== 'tool')
-      .filter((message) => message !== last && textOf(message) !== '')
-      .slice(-REPLAY_TURNS)
-    if (earlier.length > 0) {
-      const lines = earlier.map((message) => `${message.role === 'assistant' ? 'Assistant' : 'User'}: ${textOf(message)}`)
+    const earlier = replayOf(messages)
+    const lines = [
+      ...earlier.map(transcriptLine),
+      ...toolTranscript(messages.filter((message) => !fresh.includes(message))),
+    ]
+    if (lines.length > 0) {
       body = `以下是此前的对话，请据此继续：\n\n${lines.join('\n\n')}\n\nUser: ${current}`
     }
   }
   if (results.length > 0) {
-    const result = results[results.length - 1]
-    // A tool-result image is uploaded alongside this prompt rather than described
-    // in it, so name it. The count comes from the same fresh slice the uploader
-    // reads, so this note can never claim an image that was not sent.
-    const described = textOf(result)
-    const images = Array.isArray(result.content)
-      ? result.content.filter((block) => block?.type === 'image').length
-      : 0
-    const note = images === 0
-      ? described
-      : `${described}${described === '' ? '' : '\n'}（本次请求另附 ${images} 张图片）`
-    body = `Tool result from ${result.toolCallId ?? 'tool'}:\n${note}\n\n${body}`
+    // Every result of the step, not only the last: a turn that calls two tools
+    // in parallel used to answer with one of them and silently lose the other.
+    const blocks = results.map((result) => {
+      const described = textOf(result)
+      const images = imageCountOf(result)
+      const note = images === 0
+        ? described
+        : `${described}${described === '' ? '' : '\n'}（本次请求另附 ${images} 张图片）`
+      return `Tool result from ${result.toolCallId ?? 'tool'}:\n${note}`
+    })
+    body = `${blocks.join('\n\n')}\n\n${body}`
   }
   return head === '' ? body : `${head}\n\n${body}`
 }
 
 /**
+ * Scan a balanced JSON object out of `text`, honouring strings and escapes.
+ *
+ * A non-greedy regex stops at the first `}` inside a nested `arguments` object,
+ * which turned a valid envelope into an unparseable fragment and the tool call
+ * into prose.
+ * @param {string} text - the answer.
+ * @returns {string[]} every balanced `{...}` slice, in order.
+ */
+function objectSlices(text) {
+  const slices = []
+  for (let index = text.indexOf('{'); index >= 0; index = text.indexOf('{', index + 1)) {
+    let depth = 0
+    let inString = false
+    let escaped = false
+    for (let cursor = index; cursor < text.length; cursor++) {
+      const character = text[cursor]
+      if (inString) {
+        if (escaped) escaped = false
+        else if (character === '\\') escaped = true
+        else if (character === '"') inString = false
+        continue
+      }
+      if (character === '"') inString = true
+      else if (character === '{') depth++
+      else if (character === '}') {
+        depth--
+        if (depth === 0) {
+          slices.push(text.slice(index, cursor + 1))
+          index = cursor
+          break
+        }
+      }
+    }
+    if (depth !== 0) break
+  }
+  return slices
+}
+
+/**
  * Pull a tool-call envelope out of an answer.
  *
- * The prompt asks for JSON only when a tool is wanted, so a JSON object naming
- * an offered tool is a call and everything else is prose.
+ * The prompt asks for JSON only when a tool is wanted, so a JSON object that
+ * names an offered tool *and* carries an arguments object is a call; anything
+ * else is prose. Requiring an arguments object is what keeps an answer that
+ * merely quotes `{"name":"read_file"}` from being executed as a call.
  * @param {string} text - the settled answer.
  * @param {readonly { name: string }[] | undefined} tools - the offered tools.
  * @returns {{ id: string, name: string, arguments: string }[] | undefined} the calls.
@@ -180,11 +321,7 @@ function toolCallsOf(text, tools) {
   if (!Array.isArray(tools) || tools.length === 0) return undefined
   const offered = new Set(tools.map((tool) => tool.name).filter(Boolean))
   const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/, '').trim()
-  // The whole answer first, then any JSON object padded with prose.
-  const candidates = trimmed.startsWith('{') ? [trimmed] : []
-  for (const match of text.matchAll(/\{[\s\S]*?\}(?=\s*(?:```|$|\n\{))/g)) {
-    if (match[0] !== trimmed) candidates.push(match[0])
-  }
+  const candidates = trimmed.startsWith('{') ? [trimmed, ...objectSlices(trimmed)] : objectSlices(text)
   for (const candidate of candidates) {
     let parsed
     try {
@@ -192,31 +329,44 @@ function toolCallsOf(text, tools) {
     } catch {
       continue
     }
-    const list = Array.isArray(parsed?.tool_calls) ? parsed.tool_calls : (parsed?.name ? [parsed] : [])
+    const list = Array.isArray(parsed?.tool_calls)
+      ? parsed.tool_calls
+      : isSingleCall(parsed) ? [parsed] : []
     const calls = list
       .filter((call) => call && offered.has(call.name))
       .map((call, index) => ({
         id: `call_${Date.now().toString(36)}_${index}`,
         name: call.name,
-        arguments: JSON.stringify(call.arguments ?? {}),
+        arguments: argumentsOf(call.arguments),
       }))
     if (calls.length > 0) return calls
   }
   return undefined
 }
 
-/**
- * The messages the model has not answered yet: everything after the last
- * assistant turn.
- *
- * One definition, used by both the prompt and the image collection, so a tool
- * result is either described *and* uploaded or neither. The old pair drifted —
- * the prompt described a tool-result image it was not given.
- * @param {readonly object[]} messages - the request history.
- * @returns {readonly object[]} the new input of this step.
- */
-function freshOf(messages) {
-  return messages.slice(messages.findLastIndex((message) => message.role === 'assistant') + 1)
+/** Whether a parsed object is a bare single tool call rather than prose. */
+function isSingleCall(parsed) {
+  return parsed !== null
+    && typeof parsed === 'object'
+    && typeof parsed.name === 'string'
+    && parsed.arguments !== null
+    && typeof parsed.arguments === 'object'
+    && !Array.isArray(parsed.arguments)
+}
+
+/** A call's arguments as the JSON string the runtime expects. */
+function argumentsOf(value) {
+  if (typeof value === 'string') {
+    // Some models serialize the arguments object into a string; a second
+    // stringify would hand the tool a quoted blob instead of an object.
+    try {
+      const parsed = JSON.parse(value)
+      if (parsed !== null && typeof parsed === 'object') return JSON.stringify(parsed)
+    } catch {
+      return JSON.stringify({})
+    }
+  }
+  return JSON.stringify(value ?? {})
 }
 
 /**
@@ -230,8 +380,8 @@ function freshOf(messages) {
  * A live thread already holds the earlier turns' images, so only the current step's
  * are sent. A request with no thread is replaying its history as text instead, and
  * an image cannot be replayed as text — so those bytes have to be re-uploaded, or
- * the model sees a conversation with no pictures in it at all. That case is the
- * one that answered "I see no image" about a picture pasted several turns ago.
+ * the model sees a conversation with no pictures in it at all. The replayed window
+ * is the same one the transcript covers, so old pictures cost nothing.
  * @param {readonly object[]} messages - the request history.
  * @param {boolean} threaded - whether the upstream thread continues.
  * @param {(ref: object) => Promise<{ data: Uint8Array, mediaType: string } | undefined>} readImage - attachment reader.
@@ -239,19 +389,20 @@ function freshOf(messages) {
  * @returns {Promise<object[]>} upload payloads.
  */
 async function imagesOf(messages, threaded, readImage, signal) {
-  const considered = threaded ? freshOf(messages) : messages
-  const images = []
+  const considered = threaded ? freshOf(messages) : [...replayOf(messages), ...freshOf(messages)]
+  const blocks = []
   for (const message of considered) {
     if (!Array.isArray(message.content)) continue
     for (const block of message.content) {
-      if (block?.type !== 'image') continue
-      const stored = await readImage(block.attachment)
-      if (stored === undefined) continue
-      signal?.throwIfAborted()
-      images.push({ ...stored, name: block.attachment?.name })
+      if (block?.type === 'image') blocks.push({ block, message })
     }
   }
-  return images
+  const stored = await mapLimit(blocks, IO_CONCURRENCY, async ({ block }) => {
+    const image = await readImage(block.attachment)
+    return image === undefined ? undefined : { ...image, name: block.attachment?.name }
+  })
+  signal?.throwIfAborted()
+  return stored.filter((image) => image !== undefined)
 }
 
 /**
@@ -264,11 +415,10 @@ export class GeminiWebAdapter {
    * @param {import('./session.mjs').SessionManager} options.sessions - the site session.
    * @param {() => Promise<{ language?: string } | undefined>} options.readAccount - the per-machine configuration.
    * @param {(ref: object) => Promise<{ data: Uint8Array, mediaType: string } | undefined>} options.readImage - attachment reader.
-   * @param {(message: string) => void} [options.log] - diagnostic sink.
    */
   constructor(options) {
     this.options = options
-    /** Upstream threads, keyed by the conversation's own first user message. */
+    /** Upstream threads, keyed by a digest of the conversation's first user message. */
     this.threads = new Map()
   }
 
@@ -380,11 +530,15 @@ export class GeminiWebAdapter {
   /**
    * @param {string} provider - the registered route.
    * @param {string} model - the model id.
-   * @param {AbortSignal} [signal] - cancellation of the model lookup.
    * @returns {Promise<{ model: object, stream: (options: object) => AsyncIterable<object> }>} the bound call.
    */
-  async prepareCall(provider, model, signal) {
-    return { model: await this.resolveModel(provider, model, signal), stream: (options) => this.generate(options) }
+  async prepareCall(provider, model) {
+    return { model: await this.resolveModel(provider, model), stream: (options) => this.generate(options) }
+  }
+
+  /** Forget every upstream conversation; a rebuilt session invalidates all of them. */
+  clearThreads() {
+    this.threads.clear()
   }
 
   /**
@@ -399,19 +553,19 @@ export class GeminiWebAdapter {
     if (!Object.hasOwn(MODELS, suffix)) {
       throw new GeminiWebError(`Gemini-Web has no model "${options.model}"`, CODES.SERVER)
     }
-
+    const mode = modeOf(suffix)
+    const level = levelOf(options.reasoningEffort)
     const account = (await this.options.readAccount()) ?? {}
     const language = account.language ?? 'zh-CN'
-    let session = await this.options.sessions.ensure()
     const head = [toolsPreamble(options.tools), options.system ?? ''].filter(Boolean).join('\n\n')
     const key = this.threadKey(options.messages)
-    const thread = this.threadOf(key, head)
-    /** Whether this turn continues an upstream conversation. */
-    const threaded = thread !== undefined
-    const images = await imagesOf(options.messages, threaded, this.options.readImage, signal)
-    const uploaded = []
-    for (const image of images) uploaded.push(...await uploadImage(session.base, session.cookies, image, signal))
-    signal?.throwIfAborted()
+
+    let session = await this.options.sessions.ensure(signal)
+    let thread = this.threadOf(key, head, options.messages.length)
+    let threaded = thread !== undefined
+    let images = await imagesOf(options.messages, threaded, this.options.readImage, signal)
+    let uploaded = []
+    let uploadedFor
 
     /** Chunks the running turn pushes; the loop below drains them. */
     const pending = []
@@ -427,8 +581,8 @@ export class GeminiWebAdapter {
     let nextIndex = 0
     let reasoningIndex = 0
     let textIndex = 0
-    // Reasoning only ever grows, across an apology retry too: a retried turn
-    // must not append a second copy of what it already showed.
+    // Reasoning only ever grows, across a retry too: a retried turn must not
+    // append a second copy of what it already showed.
     let reasoningText = ''
     let textSent = 0
     // The answer's first characters decide what it is, so nothing streams until
@@ -442,87 +596,139 @@ export class GeminiWebAdapter {
       wake?.()
     }
 
+    const onGrow = (update) => {
+      // Thinking titles arrive as whole steps, seconds before the text. A
+      // retried turn replays its steps from the top and may word them
+      // differently, so only a strict extension may be emitted; slicing a
+      // reworded prefix would send a fragment cut out of a sentence.
+      const steps = update.steps.join('\n\n')
+      if (steps.length > reasoningText.length && steps.startsWith(reasoningText)) {
+        if (!reasoningStarted) {
+          reasoningStarted = true
+          reasoningIndex = nextIndex++
+          push({ type: 'block-start', index: reasoningIndex, blockType: 'reasoning' })
+        }
+        push({ type: 'reasoning-delta', index: reasoningIndex, text: steps.slice(reasoningText.length) })
+        reasoningText = steps
+      }
+      if (!holding) {
+        if (update.text.length > textSent) {
+          if (!textStarted) {
+            textStarted = true
+            textIndex = nextIndex++
+            push({ type: 'block-start', index: textIndex, blockType: 'text' })
+          }
+          push({ type: 'text-delta', index: textIndex, text: update.text.slice(textSent) })
+          textSent = update.text.length
+        }
+        return
+      }
+      if (update.text.length < HOLD_BACK) return
+      if (ENVELOPE_START.test(update.text) || isApology(update.text)) return
+      holding = false
+      textStarted = true
+      textIndex = nextIndex++
+      push({ type: 'block-start', index: textIndex, blockType: 'text' })
+      push({ type: 'text-delta', index: textIndex, text: update.text })
+      textSent = update.text.length
+    }
+
+    /** Upload this request's images for the current session, once per session. */
+    const uploadAll = async () => {
+      if (uploadedFor === session) return
+      uploaded = images.length === 0
+        ? []
+        : (await mapLimit(images, IO_CONCURRENCY, (image) => uploadImage(session.base, session.cookies, image, signal))).flat()
+      uploadedFor = session
+    }
+
+    /** Run the payload against the current session and thread. */
+    const turnOnce = async () => {
+      await uploadAll()
+      signal?.throwIfAborted()
+      return streamTurn(session, {
+        inner: buildInner(promptOf(options.messages, head, threaded), thread, {
+          mode,
+          level,
+          language,
+          images: uploaded.length === 0 ? undefined : uploaded,
+        }),
+        mode,
+        level,
+        language,
+      }, onGrow, signal)
+    }
+
+    /**
+     * Rebuild the session on a different car after a car-shaped failure.
+     *
+     * The car this turn was bound to answered as unavailable (or out of quota).
+     * Retrying the identical request on it would fail identically, which is why
+     * the turn used to surface "模型服务暂不可用" to the user instead of healing.
+     */
+    const switchCar = async (reason) => {
+      this.options.sessions.invalidate(reason, session)
+      this.options.sessions.discardCar?.(session.carId)
+      this.clearThreads()
+      thread = undefined
+      threaded = false
+      uploadedFor = undefined
+      session = await this.options.sessions.rebuild({ signal })
+      images = await imagesOf(options.messages, threaded, this.options.readImage, signal)
+    }
+
     /**
      * Run one upstream turn.
      *
-     * Two things are repeated here, and nothing else:
+     * Three things are repeated here, and nothing else:
      *
      *   - A canned apology, which is a successful stream the retry policy cannot
      *     see, retried while still nothing has been shown to the user.
-     *   - An auth failure on the first attempt. A session is adopted from the
-     *     last run without asking the site (that is what makes a warm start
-     *     free), so the first turn after a long gap is where a cookie that has
-     *     since expired shows up. Rebuilding costs a login and heals the turn
-     *     instead of surfacing an error.
+     *   - An auth failure, once. A session is adopted from the last run without
+     *     asking the site (that is what makes a warm start free), so the first
+     *     turn after a long gap is where a cookie that has since expired shows up.
+     *   - A car the site reports as temporarily unavailable, once, on a different
+     *     car: the failure is bound to the instance, not to the request.
      */
     const run = async () => {
-      for (let apology = 0, healed = false; ;) {
+      let healed = false
+      let switched = false
+      for (let apology = 0; ;) {
         let turn
         try {
-          turn = await streamTurn(session, {
-            inner: buildInner(promptOf(options.messages, head, threaded), thread, {
-              mode: modeOf(suffix),
-              level: levelOf(options.reasoningEffort),
-              language,
-              images: uploaded.length === 0 ? undefined : uploaded,
-            }),
-            mode: modeOf(suffix),
-            level: levelOf(options.reasoningEffort),
-            language,
-          }, (update) => {
-          // Thinking titles arrive as whole steps, seconds before the text. A
-          // retried turn replays its steps from the top and may word them
-          // differently, so only a strict extension may be emitted; slicing a
-          // reworded prefix would send a fragment cut out of a sentence.
-          const steps = update.steps.join('\n\n')
-          if (steps.length > reasoningText.length && steps.startsWith(reasoningText)) {
-            if (!reasoningStarted) {
-              reasoningStarted = true
-              reasoningIndex = nextIndex++
-              push({ type: 'block-start', index: reasoningIndex, blockType: 'reasoning' })
-            }
-            push({ type: 'reasoning-delta', index: reasoningIndex, text: steps.slice(reasoningText.length) })
-            reasoningText = steps
-          }
-          if (!holding) {
-            if (update.text.length > textSent) {
-              if (!textStarted) {
-                textStarted = true
-                textIndex = nextIndex++
-                push({ type: 'block-start', index: textIndex, blockType: 'text' })
-              }
-              push({ type: 'text-delta', index: textIndex, text: update.text.slice(textSent) })
-              textSent = update.text.length
-            }
-            return
-          }
-          if (update.text.length < HOLD_BACK) return
-          if (ENVELOPE_START.test(update.text) || CANNED_APOLOGY.test(update.text)) return
-          holding = false
-          textStarted = true
-          textIndex = nextIndex++
-          push({ type: 'block-start', index: textIndex, blockType: 'text' })
-          push({ type: 'text-delta', index: textIndex, text: update.text })
-          textSent = update.text.length
-        }, signal)
+          turn = await turnOnce()
         } catch (error) {
-          // The adopted session was no longer honoured. Rebuild once, then run
-          // the identical request again: retrying is safe because nothing has
-          // been streamed yet — the same reason an apology may be repeated.
-          if (error?.code === CODES.AUTH && !healed) {
+          if (signal?.aborted) throw error
+          const nothingShown = !textStarted
+          const carLevel = error?.code === CODES.SERVER
+            || error?.code === CODES.QUOTA
+            || error?.code === CODES.RATE_LIMIT
+            || error?.code === CODES.TIMEOUT
+            || error?.code === CODES.TRANSPORT
+          const authLevel = error?.code === CODES.AUTH
+          if (authLevel && !healed) {
             healed = true
-            this.options.sessions.invalidate('upstream rejected the held session')
-            session = await this.options.sessions.rebuild()
+            this.options.sessions.invalidate('upstream rejected the held session', session)
+            session = await this.options.sessions.rebuild({ signal })
+            uploadedFor = undefined
+            continue
+          }
+          if (carLevel && nothingShown && !switched) {
+            switched = true
+            await switchCar(error?.message ?? 'car unavailable')
             continue
           }
           throw error
         }
-        if (!CANNED_APOLOGY.test(turn.text) || apology >= APOLOGY_RETRIES) return turn
+        // A long answer that merely mentions an error phrase is not an apology;
+        // only a short newly-started refusal may be repeated.
+        if (textStarted || !isApology(turn.text) || apology >= APOLOGY_RETRIES) return turn
         apology++
       }
     }
 
-    void run().then((turn) => { result = turn }, (error) => { failure = error }).finally(() => {
+    const task = run()
+    task.then((turn) => { result = turn }, (error) => { failure = error }).finally(() => {
       const wake = notify
       notify = undefined
       wake?.()
@@ -538,9 +744,15 @@ export class GeminiWebAdapter {
       await new Promise((resolve) => { notify = resolve })
     }
     if (failure !== undefined) {
-      // A dropped session is rebuilt for the next turn, not this one.
-      if (failure.code === CODES.AUTH || failure.code === CODES.TRANSPORT) {
-        this.options.sessions.invalidate(failure.message)
+      // A dropped or car-shaped failure is rebuilt for the next turn, not this one.
+      if (!signal?.aborted) {
+        if (failure.code === CODES.AUTH || failure.code === CODES.TRANSPORT || failure.code === CODES.TIMEOUT) {
+          this.options.sessions.invalidate(failure.message, session)
+        } else if (failure.code === CODES.SERVER || failure.code === CODES.QUOTA || failure.code === CODES.RATE_LIMIT) {
+          // The car answered as unusable; drop it so the next attempt re-ranks.
+          this.options.sessions.invalidate(failure.message, session)
+          this.options.sessions.discardCar?.(session.carId)
+        }
       }
       throw asFailure(failure, CODES.SERVER)
     }
@@ -569,7 +781,11 @@ export class GeminiWebAdapter {
       }
     } else {
       // The envelope is not prose. It was held back precisely so it never
-      // streamed as text, so the calls take the text block's place.
+      // streamed as text, so the calls take the text block's place — and a text
+      // block that did open must still be closed, or the stream ends unbalanced.
+      if (textStarted) {
+        yield { type: 'block-end', index: textIndex, block: { type: 'text', text: result.text.slice(0, textSent) } }
+      }
       reason = { kind: 'tool-calls' }
       for (const call of calls) {
         const index = nextIndex++
@@ -587,8 +803,8 @@ export class GeminiWebAdapter {
       // The site reports no token counts; these estimates keep the meter
       // populated without pretending to measure.
       usage: {
-        inputTokens: Math.ceil(JSON.stringify(options.messages).length / 4),
-        outputTokens: Math.ceil(answer.length / 4),
+        inputTokens: Math.ceil((head.length + result.text.length) / 4),
+        outputTokens: Math.ceil((result.text.length + reasoningText.length) / 4),
       },
     }
     yield { type: 'finish', reason }
@@ -598,6 +814,7 @@ export class GeminiWebAdapter {
         conv: result.conv,
         resp: result.resp,
         head,
+        messages: options.messages.length,
         turns: (this.threads.get(key)?.turns ?? 0) + 1,
         at: Date.now(),
       })
@@ -608,12 +825,19 @@ export class GeminiWebAdapter {
 
   /**
    * The key identifying one upstream conversation.
+   *
+   * A digest of the first user message and its first attachment. A prefix of the
+   * text was enough for two unrelated conversations with the same opening line
+   * to share one upstream thread, which crossed their contexts.
    * @param {readonly object[]} messages - the request history.
-   * @returns {string} the conversation's own first user message.
+   * @returns {string} the conversation digest.
    */
   threadKey(messages) {
     const first = messages.find((message) => message.role === 'user')
-    return textOf(first).slice(0, 400)
+    const attachment = Array.isArray(first?.content)
+      ? first.content.find((block) => block?.type === 'image')?.attachment?.attachmentId
+      : undefined
+    return createHash('sha256').update(`${textOf(first)}\u0000${attachment ?? ''}`).digest('hex').slice(0, 32)
   }
 
   /**
@@ -624,11 +848,18 @@ export class GeminiWebAdapter {
    * history has to be replayed as text instead.
    * @param {string} key - the conversation key.
    * @param {string} head - this request's head.
+   * @param {number} [length] - the request's message count, to detect a rewind.
    * @returns {{ conv: string, resp: string } | undefined} the upstream ids.
    */
-  threadOf(key, head) {
+  threadOf(key, head, length) {
     const thread = this.threads.get(key)
     if (thread === undefined) return undefined
+    // A shorter history than the one this thread answered means the conversation
+    // was rewound or forked; continuing upstream would answer a different chat.
+    if (length !== undefined && length < thread.messages) {
+      this.threads.delete(key)
+      return undefined
+    }
     if (thread.head !== head || thread.turns >= MAX_THREAD_TURNS || Date.now() - thread.at > SESSION_TTL_MS) {
       this.threads.delete(key)
       return undefined

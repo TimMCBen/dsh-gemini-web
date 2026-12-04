@@ -36,7 +36,32 @@ const CODE_QUOTA = 1003
 /** How long a body may stay silent before the turn is treated as lost. */
 const STALL_MS = 45_000
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+function abortErrorOf(signal, fallback) {
+  return signal?.reason ?? fallback ?? new DOMException('The operation was aborted.', 'AbortError')
+}
+
+function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.reject(abortErrorOf(signal))
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(abortErrorOf(signal))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** Normalize `(signal, options)` or `({ signal, tries })` call forms. */
+function callOptions(signalOrOptions, options) {
+  if (signalOrOptions && typeof signalOrOptions === 'object' && !('aborted' in signalOrOptions)) {
+    return { signal: signalOrOptions.signal, tries: signalOrOptions.tries }
+  }
+  return { signal: signalOrOptions, tries: options?.tries }
+}
 
 /**
  * True for a failure a repeated request can survive: a dropped socket, a
@@ -66,6 +91,7 @@ export async function request(url, init = {}, options = {}) {
   const timeoutMs = options.timeoutMs ?? 20_000
   let last
   for (let attempt = 0; attempt < tries; attempt++) {
+    if (init.signal?.aborted) throw abortErrorOf(init.signal)
     // The deadline covers the wait for headers only: a StreamGenerate body
     // legitimately runs for minutes and is guarded by its own idle timer.
     const controller = new AbortController()
@@ -77,13 +103,20 @@ export async function request(url, init = {}, options = {}) {
       })
       // A 5xx is the site failing, not answering; a 4xx is an answer.
       if (response.status < 500) return response
+      await response.body?.cancel?.().catch(() => {})
       last = new GeminiWebError(`site returned HTTP ${response.status}`, CODES.SERVER, { retryable: true })
     } catch (error) {
-      last = new GeminiWebError(`site unreachable: ${error?.message ?? 'unknown'}`, CODES.TRANSPORT, { cause: error, retryable: true })
+      if (init.signal?.aborted) throw abortErrorOf(init.signal, error)
+      const timedOut = controller.signal.aborted
+      last = new GeminiWebError(
+        timedOut ? `site timed out after ${timeoutMs}ms` : `site unreachable: ${error?.message ?? 'unknown'}`,
+        timedOut ? CODES.TIMEOUT : CODES.TRANSPORT,
+        { cause: error, retryable: true },
+      )
     } finally {
       clearTimeout(timer)
     }
-    if (attempt < tries - 1) await sleep(300 * (attempt + 1))
+    if (attempt < tries - 1) await sleep(300 * (attempt + 1), init.signal)
   }
   throw last
 }
@@ -94,7 +127,18 @@ export async function request(url, init = {}, options = {}) {
  * @returns {string[]} cookie pairs, ready to join with `; `.
  */
 export function cookiePairs(response) {
-  return response.headers.getSetCookie().map((cookie) => cookie.split(';')[0])
+  return response.headers.getSetCookie().map((cookie) => cookie.split(';')[0].trim()).filter(Boolean)
+}
+
+/** Merge cookie jars, keeping the newest value per cookie name. */
+export function mergeCookies(base, incoming) {
+  const jar = new Map()
+  for (const cookie of [...base, ...incoming]) {
+    const pair = String(cookie ?? '').split(';')[0].trim()
+    const eq = pair.indexOf('=')
+    if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair)
+  }
+  return [...jar.values()]
 }
 
 /** The cookie header value for a jar. */
@@ -108,7 +152,12 @@ const cookieHeader = (cookies) => cookies.join('; ')
  */
 async function jsonOf(response, what) {
   const body = await response.text()
-  if (!response.ok) throw new GeminiWebError(`${what} HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.AUTH)
+  if (!response.ok) {
+    if (response.status === 429) {
+      throw new GeminiWebError(`${what} HTTP 429: ${body.slice(0, 200)}`, CODES.RATE_LIMIT, { retryable: true })
+    }
+    throw new GeminiWebError(`${what} HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.AUTH)
+  }
   try {
     return JSON.parse(body)
   } catch (error) {
@@ -121,21 +170,23 @@ async function jsonOf(response, what) {
  * is why the caller persists it instead of logging in again.
  * @param {string} base - site origin, no trailing slash.
  * @param {{ userToken: string, password: string }} account - the configured account.
- * @param {AbortSignal} [signal] - cancellation.
+ * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signal] - cancellation or options.
+ * @param {{ tries?: number }} [options] - optional request options.
  * @returns {Promise<string[]>} the cookie jar.
  */
-export async function login(base, account, signal) {
+export async function login(base, account, signal, options) {
+  const { signal: resolvedSignal, tries } = callOptions(signal, options)
   const response = await request(`${base}/frontend-api/login`, {
     method: 'POST',
-    signal,
+    signal: resolvedSignal,
     headers: { 'content-type': 'application/json', 'user-agent': UA },
     body: JSON.stringify({ userToken: account.userToken, password: account.password }),
-  })
+  }, tries === undefined ? undefined : { tries })
   const body = await jsonOf(response, 'login')
   // The site answers 200 with a code for a wrong password, so a status check
   // alone would report success and then fail on the first RPC.
   if (body?.code !== 1) throw new GeminiWebError(`login rejected: ${body?.msg ?? 'no reason given'}`, CODES.AUTH)
-  const cookies = cookiePairs(response)
+  const cookies = mergeCookies([], cookiePairs(response))
   if (cookies.length === 0) throw new GeminiWebError('login returned no session cookie', CODES.AUTH)
   return cookies
 }
@@ -144,16 +195,18 @@ export async function login(base, account, signal) {
  * List the account's cars (model instances), each with its quota reading.
  * @param {string} base - site origin.
  * @param {string[]} cookies - the cookie jar.
- * @param {AbortSignal} [signal] - cancellation.
+ * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signal] - cancellation or options.
+ * @param {{ tries?: number }} [options] - optional request options.
  * @returns {Promise<any[]>} the car entries as the site reports them.
  */
-export async function listCars(base, cookies, signal) {
+export async function listCars(base, cookies, signal, options) {
+  const { signal: resolvedSignal, tries } = callOptions(signal, options)
   const response = await request(`${base}/frontend-api/geminiCarpage`, {
     method: 'POST',
-    signal,
+    signal: resolvedSignal,
     headers: { 'content-type': 'application/json', 'user-agent': UA, cookie: cookieHeader(cookies) },
     body: JSON.stringify({ page: 1, size: 200 }),
-  })
+  }, tries === undefined ? undefined : { tries })
   const body = await jsonOf(response, 'car list')
   return Array.isArray(body?.data?.list) ? body.data.list : []
 }
@@ -191,13 +244,16 @@ export function usableCars(cars) {
  * @param {string[]} cookies - the cookie jar from login.
  * @param {string} carId - the car to enter.
  * @param {string} carType - the site's car family (`gemini`).
- * @param {AbortSignal} [signal] - cancellation.
+ * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signal] - cancellation or options.
+ * @param {{ tries?: number }} [options] - optional request options.
  * @returns {Promise<string[]>} the jar, now carrying the car binding.
  */
-export async function enterCar(base, cookies, carId, carType, signal) {
+export async function enterCar(base, cookies, carId, carType, signal, options) {
+  const { signal: resolvedSignal, tries } = callOptions(signal, options)
   const response = await request(
     `${base}/auth/loginSession?carid=${encodeURIComponent(carId)}&carType=${encodeURIComponent(carType)}`,
-    { signal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
+    { signal: resolvedSignal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
+    tries === undefined ? undefined : { tries },
   )
   const body = await jsonOf(response, `enter car ${carId}`)
   // Success answers {"code":1,"data":"/app"}; a refusal answers code 0 with a
@@ -205,7 +261,7 @@ export async function enterCar(base, cookies, carId, carType, signal) {
   if (body?.code !== 1) {
     throw new GeminiWebError(`car ${carId} unusable: ${body?.msg ?? 'no reason given'}`, CODES.SERVER)
   }
-  return [...cookies, ...cookiePairs(response)]
+  return mergeCookies(cookies, cookiePairs(response))
 }
 
 /**
@@ -216,18 +272,28 @@ export async function enterCar(base, cookies, carId, carType, signal) {
  * they are persisted beside it and a restart does not pay for this again.
  * @param {string} base - site origin.
  * @param {string[]} cookies - the cookie jar, after car entry.
- * @param {AbortSignal} [signal] - cancellation.
+ * @param {AbortSignal | { signal?: AbortSignal, tries?: number }} [signal] - cancellation or options.
+ * @param {{ tries?: number }} [options] - optional request options.
  * @returns {Promise<{ tokens: { at: string, fsid: string, bl: string }, cookies: string[] }>} tokens and the jar.
  */
-export async function pageTokens(base, cookies, signal) {
-  const response = await request(`${base}/app/`, { signal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } })
+export async function pageTokens(base, cookies, signal, options) {
+  const { signal: resolvedSignal, tries } = callOptions(signal, options)
+  const response = await request(
+    `${base}/app/`,
+    { signal: resolvedSignal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
+    tries === undefined ? undefined : { tries },
+  )
+  if (response.status === 429) {
+    await response.body?.cancel?.().catch(() => {})
+    throw new GeminiWebError('app shell rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
+  }
   const html = await response.text()
   const pick = (name) => html.match(new RegExp(`"${name}":"([^"]+)"`))?.[1]
   const tokens = { at: pick('SNlM0e'), fsid: pick('FdrFJe'), bl: pick('cfb2h') }
   if (!tokens.at || !tokens.fsid || !tokens.bl) {
     throw new GeminiWebError('app shell carries no page tokens; the session is not authenticated', CODES.AUTH)
   }
-  return { tokens, cookies: [...cookies, ...cookiePairs(response)] }
+  return { tokens, cookies: mergeCookies(cookies, cookiePairs(response)) }
 }
 
 /**
@@ -265,6 +331,10 @@ export async function uploadImage(base, cookies, image, signal) {
     body: `File name: ${name}`,
   })
   const uploadUrl = start.headers.get('x-goog-upload-url')
+  await start.body?.cancel?.().catch(() => {})
+  if (start.status === 401 || start.status === 403) {
+    throw new GeminiWebError(`image upload unauthorized (HTTP ${start.status})`, CODES.AUTH)
+  }
   if (uploadUrl === null) {
     throw new GeminiWebError(`image upload refused (HTTP ${start.status})`, CODES.SERVER, { retryable: start.status >= 500 })
   }
@@ -280,6 +350,9 @@ export async function uploadImage(base, cookies, image, signal) {
     body: image.data,
   })
   const blob = (await done.text()).trim()
+  if (done.status === 401 || done.status === 403) {
+    throw new GeminiWebError(`image upload unauthorized (HTTP ${done.status})`, CODES.AUTH)
+  }
   if (!done.ok || !blob.startsWith('/')) {
     throw new GeminiWebError(`image upload failed (HTTP ${done.status}): ${blob.slice(0, 160)}`, CODES.SERVER)
   }
@@ -337,51 +410,71 @@ export function buildInner(prompt, thread, options) {
 }
 
 /**
- * Scan JSON frames out of the response body, keeping an incomplete tail.
+ * Incremental O(N) JSON frame scanner for the response body.
  *
  * The body is `)]}'` then length-prefixed blocks, but the lengths are not
- * reliable, so a block is found by scanning to its balanced closing bracket.
- * @param {string} buffer - bytes decoded so far plus any earlier tail.
+ * reliable, so each block is found by scanning to its balanced closing bracket
+ * while preserving parser state across chunks.
  * @param {(frame: unknown[]) => void} onFrame - receives each complete frame.
- * @returns {string} the incomplete tail to prepend to the next chunk.
+ * @returns {(chunk: string) => void} push function for decoded chunks.
  */
-function frames(buffer, onFrame) {
-  let index = 0
-  for (;;) {
-    const start = buffer.indexOf('[', index)
-    if (start < 0) return buffer.slice(index)
-    let depth = 0
-    let inString = false
-    let escaped = false
-    let cursor = start
-    for (; cursor < buffer.length; cursor++) {
-      const character = buffer[cursor]
-      if (inString) {
-        if (escaped) escaped = false
-        else if (character === '\\') escaped = true
-        else if (character === '"') inString = false
-        continue
+function createFrameScanner(onFrame) {
+  let buf = ''
+  let scanPos = 0
+  let start = -1
+  let depth = 0
+  let inString = false
+  let escaped = false
+  return (chunk) => {
+    if (!chunk) return
+    buf += chunk
+    while (scanPos < buf.length) {
+      if (start < 0) {
+        const found = buf.indexOf('[', scanPos)
+        if (found < 0) {
+          buf = ''
+          scanPos = 0
+          return
+        }
+        start = found
+        scanPos = found
+        depth = 0
+        inString = false
+        escaped = false
       }
-      if (character === '"') inString = true
-      else if (character === '[') depth++
-      else if (character === ']') {
-        depth--
-        if (depth === 0) {
-          cursor++
-          break
+      for (; scanPos < buf.length; scanPos++) {
+        const character = buf[scanPos]
+        if (inString) {
+          if (escaped) escaped = false
+          else if (character === '\\') escaped = true
+          else if (character === '"') inString = false
+          continue
+        }
+        if (character === '"') inString = true
+        else if (character === '[') depth++
+        else if (character === ']') {
+          depth--
+          if (depth === 0) {
+            const end = scanPos + 1
+            try {
+              onFrame(JSON.parse(buf.slice(start, end)))
+            } catch {
+              // A malformed frame contributes nothing; later frames still carry
+              // the answer, so it never fails the turn.
+            }
+            buf = buf.slice(end)
+            scanPos = 0
+            start = -1
+            break
+          }
         }
       }
     }
-    // Still inside a frame: one partial frame whose tail must wait for the next
-    // chunk. Resuming an inner bracket would desynchronize the scan.
-    if (depth !== 0) return buffer.slice(start)
-    try {
-      onFrame(JSON.parse(buffer.slice(start, cursor)))
-    } catch {
-      // A malformed frame contributes nothing; later frames still carry the
-      // answer, so it never fails the turn.
+    if (start > 0) {
+      buf = buf.slice(start)
+      scanPos -= start
+      start = 0
     }
-    index = cursor
   }
 }
 
@@ -394,15 +487,6 @@ function stepsOf(candidate) {
   const list = candidate?.[37]?.[1]
   if (!Array.isArray(list)) return []
   return list.map((step) => String(step?.[0] ?? '').trim()).filter(Boolean)
-}
-
-/** Collect every `rc_…` answer fragment in a frame, last one last. */
-function answersIn(node, found) {
-  if (!Array.isArray(node)) return
-  if (typeof node[0] === 'string' && node[0].startsWith('rc_') && Array.isArray(node[1]) && typeof node[1][0] === 'string') {
-    found.push(node[1][0])
-  }
-  for (const child of node) answersIn(child, found)
 }
 
 /**
@@ -427,6 +511,7 @@ export async function streamTurn(session, payload, onGrow, signal) {
     signal,
     headers: {
       'content-type': 'application/x-www-form-urlencoded;charset=utf-8',
+      'user-agent': UA,
       cookie: cookieHeader(cookies),
       origin: base,
       referer: `${base}/app/`,
@@ -436,7 +521,17 @@ export async function streamTurn(session, payload, onGrow, signal) {
       'x-goog-ext-73010990-jspb': '[0,0,0]',
     },
     body: new URLSearchParams({ at: tokens.at, 'f.req': JSON.stringify([null, JSON.stringify(payload.inner)]) }).toString(),
-  }, { timeoutMs: 25_000 })
+  }, { tries: 1, timeoutMs: 25_000 })
+  if (!response.ok) {
+    const body = await response.text().catch(() => '')
+    if (response.status === 401 || response.status === 403) {
+      throw new GeminiWebError(`StreamGenerate unauthorized (HTTP ${response.status})`, CODES.AUTH)
+    }
+    if (response.status === 429) {
+      throw new GeminiWebError('StreamGenerate rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
+    }
+    throw new GeminiWebError(`StreamGenerate HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.UNKNOWN)
+  }
   if (response.body === null) throw new GeminiWebError('StreamGenerate returned no body', CODES.TRANSPORT, { retryable: true })
 
   let text = ''
@@ -466,17 +561,21 @@ export async function streamTurn(session, payload, onGrow, signal) {
       if (!Array.isArray(candidate)) continue
       const titles = stepsOf(candidate)
       const answer = typeof candidate?.[1]?.[0] === 'string' ? candidate[1][0] : ''
-      if (titles.length <= steps.length && answer.length <= text.length) continue
-      steps = titles
-      text = answer
+      const nextSteps = titles.length > steps.length ? titles : steps
+      const nextText = answer.length > text.length ? answer : text
+      if (nextSteps === steps && nextText === text) continue
+      steps = nextSteps
+      text = nextText
       onGrow?.({ steps, text })
     }
   }
 
+  const scan = createFrameScanner(handle)
   const decoder = new TextDecoder()
   const reader = response.body.getReader()
-  let tail = ''
   let idle = false
+  const onAbort = () => { void reader.cancel().catch(() => {}) }
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     for (;;) {
       // One idle deadline per read: a turn that stopped talking is already lost.
@@ -491,15 +590,19 @@ export async function streamTurn(session, payload, onGrow, signal) {
         clearTimeout(timer)
       }
       if (outcome.done) break
-      tail = frames(tail + decoder.decode(outcome.value, { stream: true }), handle)
+      scan(decoder.decode(outcome.value, { stream: true }))
     }
-    if (!idle) frames(tail + decoder.decode(), handle)
+    if (!idle && !signal?.aborted) scan(decoder.decode())
   } catch (error) {
+    if (signal?.aborted) throw abortErrorOf(signal, error)
     // A cancelled reader surfaces whatever the socket did; the turn is unusable
     // either way, so a stall and a reset leave as the same retryable failure.
     throw new GeminiWebError(`stream broke: ${error?.message ?? 'unknown'}`, CODES.TRANSPORT, { cause: error, retryable: true })
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
   }
-  if (idle) throw new GeminiWebError(`upstream stream stalled for ${STALL_MS}ms`, CODES.TRANSPORT, { retryable: true })
+  if (signal?.aborted) throw abortErrorOf(signal)
+  if (idle) throw new GeminiWebError(`upstream stream stalled for ${STALL_MS}ms`, CODES.TIMEOUT, { retryable: true })
   if (upstream !== undefined) {
     // 1061 reads as account-level but is transient: the same car serves turns
     // again after a rebuild. 1003 is a real quota stop, and retrying it only
@@ -507,9 +610,10 @@ export async function streamTurn(session, payload, onGrow, signal) {
     if (upstream.code === CODE_QUOTA) {
       throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.QUOTA)
     }
-    throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.SERVER, {
-      retryable: upstream.code === CODE_TRANSIENT,
-    })
+    if (upstream.code === CODE_TRANSIENT) {
+      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.SERVER, { retryable: true })
+    }
+    throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.UNKNOWN)
   }
   return { text, steps, conv, resp }
 }
