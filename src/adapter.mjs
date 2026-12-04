@@ -149,6 +149,13 @@ function promptOf(messages, head, threaded) {
       const lines = earlier.map((message) => `${message.role === 'assistant' ? 'Assistant' : 'User'}: ${textOf(message)}`)
       body = `以下是此前的对话，请据此继续：\n\n${lines.join('\n\n')}\n\nUser: ${current}`
     }
+    // Images from the replayed history are uploaded with this request, but their
+    // place in the text above is empty, so say how many came: otherwise the model
+    // is looking at pictures the conversation never mentions.
+    const replayed = replayedImages(messages)
+    if (replayed > 0) {
+      body = `（本次请求另附 ${replayed} 张历史图片，按对话顺序排列）\n\n${body}`
+    }
   }
   if (results.length > 0) {
     const result = results[results.length - 1]
@@ -220,26 +227,28 @@ function freshOf(messages) {
 }
 
 /**
- * The images the model has not seen yet, as upload payloads.
+ * The images this request must upload, as upload payloads.
  *
  * Two sources, because an image reaches the model two ways: the user attaches one
  * to their message, or a tool such as `read_image` returns one in its result. The
  * site takes images only alongside the prompt text of the step being sent, so both
  * are gathered here and uploaded together.
  *
- * Only fresh images are uploaded: an earlier turn's image is already in the
- * upstream thread, and a replayed history carries placeholder text in its place.
- *
- * shortcut: only the current step's images reach the model, upgrade by
- * re-uploading every image in a replayed history.
+ * A live thread already holds the earlier turns' images, so only the current step's
+ * are sent. A request with no thread is replaying its history as text instead, and
+ * an image cannot be replayed as text — so those bytes have to be re-uploaded, or
+ * the model sees a conversation with no pictures in it at all. That case is the
+ * one that answered "I see no image" about a picture pasted several turns ago.
  * @param {readonly object[]} messages - the request history.
+ * @param {boolean} threaded - whether the upstream thread continues.
  * @param {(ref: object) => Promise<{ data: Uint8Array, mediaType: string } | undefined>} readImage - attachment reader.
  * @param {AbortSignal | undefined} signal - cancellation.
  * @returns {Promise<object[]>} upload payloads.
  */
-async function imagesOf(messages, readImage, signal) {
+async function imagesOf(messages, threaded, readImage, signal) {
+  const considered = threaded ? freshOf(messages) : messages
   const images = []
-  for (const message of freshOf(messages)) {
+  for (const message of considered) {
     if (!Array.isArray(message.content)) continue
     for (const block of message.content) {
       if (block?.type !== 'image') continue
@@ -250,6 +259,25 @@ async function imagesOf(messages, readImage, signal) {
     }
   }
   return images
+}
+
+/**
+ * How many history images a replaying request uploads.
+ *
+ * Counted from the same whole-request scan as {@link imagesOf} in its unthreaded
+ * case, so the prompt's claim and the upload agree. The current step's own images
+ * are excluded: the tool-result note describes those.
+ * @param {readonly object[]} messages - the request history.
+ * @returns {number} the count.
+ */
+function replayedImages(messages) {
+  const fresh = new Set(freshOf(messages))
+  let count = 0
+  for (const message of messages) {
+    if (fresh.has(message) || !Array.isArray(message.content)) continue
+    count += message.content.filter((block) => block?.type === 'image').length
+  }
+  return count
 }
 
 /**
@@ -284,15 +312,24 @@ export class GeminiWebAdapter {
    * The site's failures are mostly its own flakiness, so transport and server
    * failures are worth repeating; quota and auth are not. Two retries is the
    * measured ceiling: observed failures recovered on the first repetition.
+   *
+   * The backoff fields are **flat**, matching what the registry's own
+   * `resolveRetryPolicy()` returns: it validates the nested `backoff` object a
+   * config file carries, then spreads it into this shape. A route's value skips
+   * that resolution, so returning a nested `backoff` here left the retry loop
+   * reading `initialDelayMs` off the top level, computing `NaN` as the delay, and
+   * failing the turn on a durable event that held a non-JSON number.
    * @param {string} _provider - the registered route.
-   * @returns {object} the policy.
+   * @returns {object} the resolved policy.
    */
   providerRetryPolicy(_provider) {
     return {
       mode: 'normal',
       maxRetries: 2,
       retryableCodes: ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'],
-      backoff: { initialDelayMs: 600, maxDelayMs: 8000, jitterRatio: 0.1 },
+      initialDelayMs: 600,
+      maxDelayMs: 8000,
+      jitterRatio: 0.1,
     }
   }
 
@@ -363,7 +400,9 @@ export class GeminiWebAdapter {
     const head = [toolsPreamble(options.tools), options.system ?? ''].filter(Boolean).join('\n\n')
     const key = this.threadKey(options.messages)
     const thread = this.threadOf(key, head)
-    const images = await imagesOf(options.messages, this.options.readImage, signal)
+    /** Whether this turn continues an upstream conversation. */
+    const threaded = thread !== undefined
+    const images = await imagesOf(options.messages, threaded, this.options.readImage, signal)
     const uploaded = []
     for (const image of images) uploaded.push(...await uploadImage(session.base, session.cookies, image, signal))
     signal?.throwIfAborted()
@@ -415,7 +454,7 @@ export class GeminiWebAdapter {
         let turn
         try {
           turn = await streamTurn(session, {
-            inner: buildInner(promptOf(options.messages, head, thread !== undefined), thread, {
+            inner: buildInner(promptOf(options.messages, head, threaded), thread, {
               mode: modeOf(suffix),
               level: levelOf(options.reasoningEffort),
               language,

@@ -267,6 +267,31 @@ await check('a tool result carrying an image is uploaded too', async () => {
   assert.ok(generate.body.includes('image%2Fpng'), 'the tool-result image reached the site')
 })
 
+await check('the retry policy is flat, the shape the retry loop reads', async () => {
+  // A route's policy skips `resolveRetryPolicy()`, which validates a nested
+  // `backoff` then spreads it flat. Returning the nested form here made the retry
+  // loop read `initialDelayMs` off the top level and compute a NaN delay, which a
+  // durable `llm/retry` event refuses to store — the turn failed instead of
+  // retrying.
+  const policy = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  }).providerRetryPolicy('gemini-web')
+  assert.equal(policy.mode, 'normal')
+  assert.equal(policy.backoff, undefined, 'no nested backoff is returned')
+  for (const field of ['initialDelayMs', 'maxDelayMs', 'jitterRatio']) {
+    assert.ok(Number.isFinite(policy[field]), `${field} is a finite number, was ${String(policy[field])}`)
+  }
+  // Reproduce the loop's own arithmetic: every delay must be a finite number.
+  for (let retry = 1; retry <= policy.maxRetries; retry++) {
+    const exponent = Math.min(retry - 1, 1024)
+    const exponential = Math.min(policy.initialDelayMs * 2 ** exponent, policy.maxDelayMs)
+    const delay = Math.min(exponential, policy.maxDelayMs)
+    assert.ok(Number.isFinite(delay), `retry ${retry} delay is finite, was ${delay}`)
+  }
+})
+
 await check('a session with no live thread replays its whole history', async () => {
   // A restart empties the in-process thread map, so the next turn continues with
   // no upstream conversation. Replaying only this step's messages replayed one
@@ -308,25 +333,30 @@ await check('a very long history is replayed newest-first, not in full', async (
   assert.ok(decoded.length < 20_000, `the replay stayed bounded, was ${decoded.length} characters`)
 })
 
-await check('a text-only follow-up claims no image it was not given', async () => {
-  // The prompt and the uploader share one definition of "fresh"; when they drifted,
-  // the prompt announced an image from an earlier tool result and none was sent, so
-  // the model reported a picture it could not see.
+await check('a replayed history re-uploads its images, and says so', async () => {
+  // A restart leaves no upstream thread, so the history is replayed as text — and an
+  // image cannot be replayed as text. Its bytes have to go with the request, or the
+  // model is told about a picture and given nothing, which is the "I see no image"
+  // answer about a photo pasted several turns earlier.
   const sent = await sentBodies({
     readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/jpeg' }),
     messages: [
-      { role: 'user', content: [{ type: 'text', text: 'read it' }] },
-      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read_image', arguments: '{}' }] },
-      { role: 'tool', toolCallId: 'c1', content: [{ type: 'image', attachment: { attachmentId: 'sha256:z', mediaType: 'image/jpeg', bytes: 1, name: 'z.jpg' } }] },
-      { role: 'assistant', content: [{ type: 'text', text: 'I only got metadata' }] },
-      { role: 'user', content: [{ type: 'text', text: 'try again' }] },
+      { role: 'user', content: [{ type: 'text', text: 'first' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+      { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:z', mediaType: 'image/jpeg', bytes: 1, name: 'z.jpg' } }, { type: 'text', text: 'what is this' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'a picture' }] },
+      { role: 'user', content: [{ type: 'text', text: 'look again' }] },
     ],
   })
-  assert.equal(sent.some((entry) => entry.headers?.['x-goog-upload-command'] === 'start'), false, 'nothing was uploaded')
+  // The earlier image is uploaded again, for the new thread.
+  assert.equal(sent.some((entry) => entry.headers?.['x-goog-upload-command'] === 'start'), true, 'the history image was uploaded')
   const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
   const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
-  assert.ok(decoded.includes('try again'), 'the new text reached the site')
-  assert.ok(!decoded.includes('本次请求另附'), 'the prompt claimed no attachment')
+  assert.ok(decoded.includes('look again'), 'the new text reached the site')
+  assert.ok(decoded.includes('本次请求另附 1 张历史图片'), 'the prompt named the replayed image')
+  // Decoded, so the MIME type appears plain rather than URL-escaped.
+  assert.ok(decoded.includes('image/jpeg'), 'the image reference reached the site')
+  assert.ok(decoded.includes('/blob/abc'), 'the uploaded blob path reached the site')
 })
 
 console.log(`\n${checks} checks passed`)
