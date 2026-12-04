@@ -201,6 +201,53 @@ Two retries is measured: observed flakes recovered on the first repetition.
 The apology retry and the session heal live above this policy because neither is
 visible to it (one is a successful stream, the other happens before any yield).
 
+The backoff fields are returned **flat** (`initialDelayMs`, `maxDelayMs`,
+`jitterRatio` beside `mode`/`maxRetries`), not nested under `backoff`. A config file's
+policy goes through `resolveRetryPolicy()`, which validates the nested form and
+spreads it flat; a route's own value skips that step and is used as-is. Returning
+the nested form made the retry loop read `initialDelayMs` off the top level, compute
+a `NaN` delay, and fail the turn on a durable `llm/retry` event that refused a
+non-JSON number.
+
+## Images
+
+An image reaches the model two ways and both are handled: attached to the user's
+message, or returned by a tool such as `read_image`. They are the same block shape on
+different roles. The site takes images only alongside the prompt text of the step
+being sent, so both are uploaded first and referenced in `inner[0][3]`.
+
+**Which images are sent depends on whether there is an upstream thread.** A live
+thread already holds the earlier turns' pictures, so only the current step's are
+uploaded. With no thread — a fresh session, or one this process never adopted after
+a restart — the history is replayed as text, and an image cannot be replayed as text:
+its bytes have to be uploaded again or the model sees a conversation with no pictures
+in it. Getting this wrong is what produced "I see no image" about a photo pasted
+several turns earlier, while the same picture worked after switching to another
+provider.
+
+The images travel as images. No line is added to the prompt counting them, and none
+describes them: the harness would be talking to the model in the user's voice. A
+`read_image` tool result is the one exception, because its image is the subject of
+the step.
+
+Reading is `attachments.readImage(ref)`, which answers `{ ref, data }` — the media
+type lives on the nested `ref`. Reading it off the top level yields `undefined`, the
+upload then names an undefined MIME type, and the site refuses the image without an
+error the model can see.
+
+## The adapter contract
+
+The registry calls `providerInfo`, `providerRetryPolicy`, `imageRequestPricing`,
+`imageRequestTarget`, `listModels`, `resolveModel`, and `prepareCall` on every
+adapter without a guard. This adapter is a plain object, not a subclass of the
+published base class (a GitHub bundle cannot depend on the Host's own packages), so
+every one of those must be implemented here. A missing `imageRequestPricing` threw
+`is not a function` inside context compaction and refused the model switch outright;
+`imageRequestTarget` missing would break every request carrying an image.
+`imageRequestPricing` answers `undefined` (the site bills per account, not per image
+token), and `imageRequestTarget` returns the image unchanged, which is what the base
+class default does.
+
 ## Known limits
 
 - **Not an official Gemini API.** The site is a third-party account pool; its
@@ -211,6 +258,10 @@ visible to it (one is a successful stream, the other happens before any yield).
 - **A TLS reset mid-body cannot be resumed.** The stream errors and the turn is
   retried from the top.
   `shortcut: body reads are not resumable, upgrade by persisting the frame offset and re-issuing with a resume token if the site ever offers one.`
+- **A replayed history re-uploads every image it covers**, so a very long
+  image-heavy conversation pays that upload again after a restart. The replay itself
+  is capped at the newest 40 messages.
+  `shortcut: the replay window bounds the re-upload, upgrade by persisting the upstream thread ids across restarts.`
 - **Only the current step's images are sent.** An image already in a live upstream
   thread needs no resending, so it is not resent; a replayed history over a rebuilt
   thread carries placeholder text where an earlier image was.

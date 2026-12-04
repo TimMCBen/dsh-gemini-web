@@ -333,11 +333,34 @@ await check('a very long history is replayed newest-first, not in full', async (
   assert.ok(decoded.length < 20_000, `the replay stayed bounded, was ${decoded.length} characters`)
 })
 
-await check('a replayed history re-uploads its images, and says so', async () => {
+await check('the adapter answers every method the registry calls', async () => {
+  // The registry calls these without a guard. This adapter is a plain object, not a
+  // subclass of the published base class, so a method it forgets is a TypeError
+  // mid-turn: a missing `imageRequestPricing` broke context compaction and refused
+  // the model switch outright.
+  const subject = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  for (const method of ['providerInfo', 'providerRetryPolicy', 'imageRequestPricing', 'imageRequestTarget', 'listModels', 'resolveModel', 'prepareCall']) {
+    assert.equal(typeof subject[method], 'function', `${method} is implemented`)
+  }
+  // No route-owned pricing, and the image is sent as stored.
+  assert.equal(subject.imageRequestPricing('gemini-web', 'gemini-neon'), undefined)
+  assert.deepEqual(
+    subject.imageRequestTarget('gemini-web', 'gemini-neon', { width: 4, height: 3, bytes: 99 }),
+    { width: 4, height: 3, maxBytes: 99 },
+  )
+})
+
+await check('a replayed history re-uploads its images, without narrating them', async () => {
   // A restart leaves no upstream thread, so the history is replayed as text — and an
   // image cannot be replayed as text. Its bytes have to go with the request, or the
   // model is told about a picture and given nothing, which is the "I see no image"
-  // answer about a photo pasted several turns earlier.
+  // answer about a photo pasted several turns earlier. The images travel as images;
+  // the prompt gets no bookkeeping line about how many rode along, because that is
+  // the harness talking to the model in the user's voice.
   const sent = await sentBodies({
     readImage: async () => ({ data: new Uint8Array([1]), mediaType: 'image/jpeg' }),
     messages: [
@@ -353,10 +376,10 @@ await check('a replayed history re-uploads its images, and says so', async () =>
   const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
   const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
   assert.ok(decoded.includes('look again'), 'the new text reached the site')
-  assert.ok(decoded.includes('本次请求另附 1 张历史图片'), 'the prompt named the replayed image')
   // Decoded, so the MIME type appears plain rather than URL-escaped.
   assert.ok(decoded.includes('image/jpeg'), 'the image reference reached the site')
   assert.ok(decoded.includes('/blob/abc'), 'the uploaded blob path reached the site')
+  assert.ok(!decoded.includes('另附'), 'the prompt added no attachment bookkeeping')
 })
 
 console.log(`\n${checks} checks passed`)

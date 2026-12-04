@@ -149,13 +149,6 @@ function promptOf(messages, head, threaded) {
       const lines = earlier.map((message) => `${message.role === 'assistant' ? 'Assistant' : 'User'}: ${textOf(message)}`)
       body = `以下是此前的对话，请据此继续：\n\n${lines.join('\n\n')}\n\nUser: ${current}`
     }
-    // Images from the replayed history are uploaded with this request, but their
-    // place in the text above is empty, so say how many came: otherwise the model
-    // is looking at pictures the conversation never mentions.
-    const replayed = replayedImages(messages)
-    if (replayed > 0) {
-      body = `（本次请求另附 ${replayed} 张历史图片，按对话顺序排列）\n\n${body}`
-    }
   }
   if (results.length > 0) {
     const result = results[results.length - 1]
@@ -262,25 +255,6 @@ async function imagesOf(messages, threaded, readImage, signal) {
 }
 
 /**
- * How many history images a replaying request uploads.
- *
- * Counted from the same whole-request scan as {@link imagesOf} in its unthreaded
- * case, so the prompt's claim and the upload agree. The current step's own images
- * are excluded: the tool-result note describes those.
- * @param {readonly object[]} messages - the request history.
- * @returns {number} the count.
- */
-function replayedImages(messages) {
-  const fresh = new Set(freshOf(messages))
-  let count = 0
-  for (const message of messages) {
-    if (fresh.has(message) || !Array.isArray(message.content)) continue
-    count += message.content.filter((block) => block?.type === 'image').length
-  }
-  return count
-}
-
-/**
  * The adapter. It is a plain object with the method set the registry calls;
  * see the module note for why it cannot extend the published base class.
  */
@@ -331,6 +305,38 @@ export class GeminiWebAdapter {
       maxDelayMs: 8000,
       jitterRatio: 0.1,
     }
+  }
+
+  /**
+   * Image pricing for one route.
+   *
+   * The registry calls this on every adapter without a guard, so a missing method
+   * throws inside context compaction ("imageRequestPricing is not a function") and
+   * fails the whole turn. This adapter is a plain object rather than a subclass of
+   * the published base class, so it has to answer the contract itself. The site
+   * bills per account rather than per image token, so no route-owned pricing is
+   * declared and the caller falls back to its own neutral estimate.
+   * @param {string} _provider - the registered route.
+   * @param {string} _model - the exact model id.
+   * @returns {undefined} no route-owned pricing.
+   */
+  imageRequestPricing(_provider, _model) {
+    return undefined
+  }
+
+  /**
+   * The image projection this route sends: unchanged.
+   *
+   * Same contract gap as {@link imageRequestPricing}. The base class default keeps
+   * the normalized image as-is, and this adapter uploads the bytes the store hands
+   * it, so the default shape is the correct answer.
+   * @param {string} _provider - the registered route.
+   * @param {string} _model - the exact model id.
+   * @param {{ width: number, height: number, bytes: number }} image - normalized image reference.
+   * @returns {{ width: number, height: number, maxBytes: number }} the target.
+   */
+  imageRequestTarget(_provider, _model, image) {
+    return { width: image.width, height: image.height, maxBytes: image.bytes }
   }
 
   /**
