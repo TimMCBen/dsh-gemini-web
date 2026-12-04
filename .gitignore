@@ -1,0 +1,13 @@
+# Scratch work: reverse-engineering probes, captures, logs. Never shipped.
+.scratch/
+research/
+node_modules/
+*.log
+
+# Local run state that must never be committed: it holds the site session.
+# Nothing secret is meant to live here — the account lives in the DSH credential
+# store — but this file is exactly where a mistake would land.
+state.json
+*.credentials.yaml
+*.err.log
+*.out.log

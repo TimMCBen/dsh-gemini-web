@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Gemini-Web",
+    "description": "把 Gemini 网页版站点的 Gemini 模型作为原生模型提供方使用，没有网关，也不占用本地端口。"
+  }
+}

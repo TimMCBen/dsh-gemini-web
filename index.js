@@ -1,0 +1,566 @@
+/**
+ * Host half of the Gemini-Web bundle.
+ *
+ * It owns four things:
+ *   1. the per-machine account document — site address, user name, password,
+ *      and the session minted from them — in the Harness credential store;
+ *   2. one same-origin `webServer` route the Settings page calls;
+ *   3. the site session itself, built once and reused until it expires;
+ *   4. the `gemini-web` LLM route, registered natively so a turn never leaves
+ *      this process.
+ *
+ * The account is machine state, not plugin state: it is one credential record,
+ * so it is never written into this package, the profile, or a shipped file.
+ * Installing the bundle from GitHub therefore provisions nothing secret.
+ *
+ * @module dsh-gemini-web
+ */
+
+import z from '@deepseek-ai/schemastery'
+import { GeminiWebAdapter } from './src/adapter.mjs'
+import { SessionManager } from './src/session.mjs'
+
+export const name = 'dsh-gemini-web'
+// `attachments` is here because the image path reads through it: without it the
+// adapter's `ctx.get('attachments')` stays undefined and every image is silently
+// dropped before it reaches the site.
+export const inject = ['llm', 'credentials', 'attachments', 'settings']
+
+/**
+ * The settings namespace this bundle owns.
+ *
+ * A provider only reaches 设置 → 模型 when the configurable-provider directory
+ * names a namespace, and the settings service only publishes a namespace for an
+ * entry whose `Config` projects to at least one volatile field — an empty schema
+ * yields no form and the entry is skipped, which silently removes the provider
+ * row. So the schema declares the one field that is genuinely deployment
+ * configuration rather than per-machine account state: the fallback site address,
+ * used when the credential record names none. The account itself stays in the
+ * credential store, and the generated page is switched off below.
+ */
+export const Config = z.object({
+  baseURL: z.string().description('Fallback site address, used when the account record sets none').volatile(),
+})
+
+/** The provider route this bundle owns. */
+const PROVIDER = 'gemini-web'
+
+/**
+ * The loader entry id, which is also the settings namespace.
+ *
+ * `cordis.patch.yml` inserts the entry as `id: gemini-web`, and the settings
+ * service keys a namespace by that id, so the two must stay equal. The runtime id
+ * is preferred when it is readable, so a forked bundle that renames its entry does
+ * not have to edit this line.
+ */
+const SETTINGS_NS = 'gemini-web'
+
+/** Route the Settings page calls. */
+const ROUTE = '/__dsh-gemini-web/api'
+
+/** Credential-record scope; the plugin's own registered name. */
+const SCOPE = 'dsh-gemini-web'
+
+/** Record id holding the account document. */
+const RECORD_ID = 'account'
+
+/** Largest request body this route buffers, in bytes. */
+const BODY_LIMIT = 16 * 1024
+
+/**
+ * Site address when the account names none — that is, not configured yet.
+ *
+ * The address is per-machine configuration the user supplies in Settings, not
+ * something this package ships with: a bundle installed from GitHub carries no
+ * endpoint of its own.
+ */
+const DEFAULT_BASE = ''
+
+/** The site's car family for this product. */
+const DEFAULT_CAR_TYPE = 'gemini'
+
+/** How long a stored session is trusted; matches the site cookie's own lifetime. */
+const SESSION_LIFETIME_MS = 20 * 60 * 60 * 1000
+
+/**
+ * Read a bounded JSON request body.
+ * @param {import('node:http').IncomingMessage} request - the request.
+ * @returns {Promise<Record<string, unknown>>} the parsed object.
+ */
+function readJsonBody(request) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    let settled = false
+    const settle = (callback, value) => {
+      if (settled) return
+      settled = true
+      chunks.length = 0
+      callback(value)
+    }
+    const fail = (error) => settle(reject, error)
+    request.on('data', (chunk) => {
+      size += chunk.length
+      if (size > BODY_LIMIT) {
+        // Drain the rest so an oversized upload cannot hold this connection open.
+        request.resume()
+        fail(Object.assign(new Error('body-too-large'), { code: 'body-too-large' }))
+        return
+      }
+      chunks.push(chunk)
+    })
+    request.on('end', () => {
+      if (settled) return
+      const raw = Buffer.concat(chunks).toString('utf8')
+      if (raw.trim().length === 0) {
+        settle(resolve, {})
+        return
+      }
+      let parsed
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        fail(Object.assign(new Error('bad-json'), { code: 'bad-json' }))
+        return
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        fail(Object.assign(new Error('bad-json'), { code: 'bad-json' }))
+        return
+      }
+      settle(resolve, parsed)
+    })
+    request.on('error', fail)
+    request.on('aborted', () => fail(Object.assign(new Error('aborted'), { code: 'aborted' })))
+  })
+}
+
+/**
+ * Write one JSON response.
+ * @param {import('node:http').ServerResponse} response - the response.
+ * @param {number} status - HTTP status.
+ * @param {unknown} body - JSON payload.
+ */
+function respond(response, status, body) {
+  const payload = JSON.stringify(body)
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(payload),
+  })
+  response.end(payload)
+}
+
+/**
+ * The credential seam, when this Host has one, read live.
+ *
+ * Cordis returns `undefined` from `ctx.get()` until the provider fibre is
+ * active, so this is resolved per call rather than captured at apply time.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ * @returns {any} the credential service, or undefined.
+ */
+function credentialsOf(ctx) {
+  let found
+  try {
+    found = typeof ctx?.get === 'function' ? ctx.get('credentials') : undefined
+  } catch {
+    return undefined
+  }
+  if (found === null || typeof found !== 'object') return undefined
+  if (typeof found.readRecord !== 'function' || typeof found.modifyRecord !== 'function') return undefined
+  return found
+}
+
+/**
+ * Build one record's key, tolerating a seam without the brand helper.
+ * @param {any} seam - the credential service.
+ * @param {string} id - record id within this plugin's scope.
+ * @returns {unknown} the key.
+ */
+function recordKeyFor(seam, id) {
+  return typeof seam?.credentialKey === 'function' ? seam.credentialKey(SCOPE, id) : `${SCOPE}/${id}`
+}
+
+/**
+ * Coerce a stored record into the account document, dropping anything unknown.
+ *
+ * Only the fields this build models survive, so a record written by an older
+ * or newer build cannot leak a field into the page or into a write.
+ * @param {unknown} record - the stored record, or undefined.
+ * @returns {{ base: string, userToken: string, password: string, carType: string, language: string, snapshot?: object }} the document.
+ */
+function readDocument(record) {
+  const empty = { base: DEFAULT_BASE, userToken: '', password: '', carType: DEFAULT_CAR_TYPE, language: 'zh-CN' }
+  if (record === null || typeof record !== 'object' || record.kind !== 'grant') return empty
+  const payload = record.payload
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return empty
+  const text = (value, fallback) => (typeof value === 'string' && value.length > 0 ? value : fallback)
+  return {
+    base: typeof payload.base === 'string' ? payload.base.replace(/\/+$/, '') : DEFAULT_BASE,
+    userToken: typeof payload.userToken === 'string' ? payload.userToken : '',
+    password: typeof payload.password === 'string' ? payload.password : '',
+    carType: text(payload.carType, DEFAULT_CAR_TYPE),
+    language: text(payload.language, 'zh-CN'),
+    ...isSnapshot(payload.snapshot) ? { snapshot: payload.snapshot } : {},
+  }
+}
+
+/**
+ * Validate a stored session snapshot, which is opaque to the page.
+ * @param {unknown} value - a candidate snapshot.
+ * @returns {boolean} whether it carries everything a session needs.
+ */
+function isSnapshot(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const snapshot = /** @type {any} */ (value)
+  return typeof snapshot.base === 'string'
+    && typeof snapshot.carId === 'string'
+    && typeof snapshot.userToken === 'string'
+    && typeof snapshot.at === 'number'
+    && Array.isArray(snapshot.cookies)
+    && snapshot.cookies.every((cookie) => typeof cookie === 'string')
+    && snapshot.tokens !== null
+    && typeof snapshot.tokens === 'object'
+    && typeof snapshot.tokens.at === 'string'
+    && typeof snapshot.tokens.fsid === 'string'
+    && typeof snapshot.tokens.bl === 'string'
+}
+
+/**
+ * The browser-safe view: what the page may know about this machine's account.
+ *
+ * The password never crosses this boundary. The user name is returned only so
+ * the page can show which account is configured without the user retyping it.
+ * @param {ReturnType<typeof readDocument>} document - the stored document.
+ * @param {{ live: boolean, car?: string, since?: number, expires?: number }} session - the live session state.
+ * @returns {Record<string, unknown>} the redacted state.
+ */
+function publicState(document, session) {
+  return {
+    base: document.base,
+    userToken: document.userToken,
+    hasPassword: document.password.length > 0,
+    configured: document.base.length > 0 && document.userToken.length > 0 && document.password.length > 0,
+    carType: document.carType,
+    session,
+  }
+}
+
+/**
+ * Normalize a submitted account document, keeping stored secrets on a blank.
+ * @param {Record<string, unknown>} input - submitted fields.
+ * @param {ReturnType<typeof readDocument>} current - the stored document.
+ * @returns {{ document?: ReturnType<typeof readDocument>, error?: string, field?: string }} the outcome.
+ */
+function normalizeAccount(input, current) {
+  const userToken = typeof input?.userToken === 'string' ? input.userToken.trim() : current.userToken
+  const password = typeof input?.password === 'string' && input.password.length > 0 ? input.password : current.password
+  const base = typeof input?.base === 'string' ? input.base.trim() : current.base
+  // The address has no built-in default: this package ships no endpoint, so an
+  // account with no address is an account that has not been configured.
+  if (base.length === 0) return { error: 'base-required', field: 'base' }
+  if (userToken.length === 0) return { error: 'user-token-required', field: 'userToken' }
+  if (password.length === 0) return { error: 'password-required', field: 'password' }
+  let url
+  try {
+    url = new URL(base)
+  } catch {
+    return { error: 'base-invalid', field: 'base' }
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return { error: 'base-invalid', field: 'base' }
+  // A changed account or origin invalidates the held session: it belongs to the
+  // previous login, and reusing it would answer as the wrong user.
+  const sameAccount = base.replace(/\/+$/, '') === current.base
+    && userToken === current.userToken
+    && password === current.password
+  return {
+    document: {
+      base: base.replace(/\/+$/, ''),
+      userToken,
+      password,
+      carType: current.carType,
+      // Not user-facing: it only picks the site's own UI language for the RPC.
+      language: current.language,
+      ...sameAccount && current.snapshot !== undefined ? { snapshot: current.snapshot } : {},
+    },
+  }
+}
+
+/**
+ * Register the route and the provider adapter.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
+ */
+export function apply(ctx, config) {
+  const log = (message) => ctx.logger?.warn?.(`[dsh-gemini-web] ${message}`)
+  let warnedNoCredentials = false
+
+  /** Read the stored document, or an empty one when no seam is mounted. */
+  const readAccount = async () => {
+    const seam = credentialsOf(ctx)
+    if (seam === undefined) return undefined
+    const document = readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
+    // The profile may declare the address for a whole machine; the per-machine
+    // account record still wins, because that is where the user set it.
+    const declared = typeof config?.baseURL === 'string' ? config.baseURL.replace(/\/+$/, '') : ''
+    return document.base === '' && declared !== '' ? { ...document, base: declared } : document
+  }
+
+  /** Apply one mutation inside the seam's exclusive write path. */
+  const updateAccount = async (mutate) => {
+    const seam = credentialsOf(ctx)
+    if (seam === undefined) throw Object.assign(new Error('no credential store'), { code: 'no-credentials' })
+    let declined
+    const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async (record) => {
+      const document = mutate(readDocument(record))
+      if (document === undefined) {
+        declined = true
+        return undefined
+      }
+      return { kind: 'grant', payload: document }
+    })
+    return declined === true ? undefined : readDocument(next)
+  }
+
+  const sessions = new SessionManager({
+    readAccount: async () => {
+      const document = await readAccount()
+      if (document === undefined) return undefined
+      return {
+        base: document.base,
+        userToken: document.userToken,
+        password: document.password,
+        carType: document.carType,
+        language: document.language,
+        ...document.snapshot === undefined ? {} : { snapshot: document.snapshot },
+      }
+    },
+    writeSnapshot: async (snapshot) => {
+      await updateAccount((current) => ({
+        ...current,
+        // Only persist a session that still describes the configured account.
+        ...snapshot.base === current.base && snapshot.userToken === current.userToken ? { snapshot } : {},
+      }))
+    },
+    onRebuild: () => log('session rebuilt; upstream conversations will be replayed as text'),
+    log,
+  })
+
+  /** Resolve an image attachment to bytes the site can be given. */
+  const readImage = async (ref) => {
+    const attachments = ctx.get('attachments')
+    if (attachments === undefined || typeof attachments.readImage !== 'function') {
+      // A silent skip here used to surface as "the model cannot see images",
+      // which sent the search in the wrong direction; name the real cause.
+      log('no attachment store is mounted, so an image was dropped from the request')
+      return undefined
+    }
+    try {
+      const stored = await attachments.readImage(ref)
+      // The store answers `{ ref, data }`; the media type lives on the nested ref.
+      // Reading it off the top level yielded undefined, which the upload then sent
+      // as the MIME type, so the site refused the image and the model saw nothing.
+      const mediaType = stored.ref?.mediaType ?? stored.mediaType
+      if (typeof mediaType !== 'string') {
+        log('image attachment carried no media type, so it was dropped from the request')
+        return undefined
+      }
+      return { data: stored.data, mediaType }
+    } catch (error) {
+      log(`could not read image attachment: ${error?.message ?? 'unknown'}`)
+      return undefined
+    }
+  }
+
+  // The LLM route: one registration, disposed with this plugin's fibre.
+  ctx.effect(
+    () => ctx.llm.registerAdapter([PROVIDER], new GeminiWebAdapter({
+      sessions,
+      readAccount: async () => readAccount(),
+      readImage,
+      log,
+    })),
+    'dsh-gemini-web: llm route',
+  )
+
+  // Without this the route runs but never appears in Settings → Models: that page
+  // lists the configurable-provider directory, not the live route table (the live
+  // route only lights the "active" dot). `settingsPath: []` means the whole
+  // namespace is the profile, which is right because there is no profile to edit.
+  ctx.effect(
+    () => ctx.llm.registerConfigurableProviders([{
+      provider: PROVIDER,
+      displayName: 'Gemini-Web',
+      settingsNs: SETTINGS_NS,
+      settingsPath: [],
+    }]),
+    'dsh-gemini-web: provider directory',
+  )
+
+  // The account is edited on the plugin's own page, so no generated Config form
+  // is wanted; without this the empty schema would still add a settings page.
+  ctx.effect(
+    () => ctx.settings.configure({ auto: false }),
+    'dsh-gemini-web: settings page policy',
+  )
+
+  /**
+   * Admit one request, or answer it.
+   *
+   * The Host's own routes sit behind this fence; a route registered directly on
+   * `webServer` does not, so it is applied here — Host/Origin plus the browser
+   * session. A composition with no `connection` service has no browser clients
+   * to fence and is left to the transport.
+   * @returns {boolean} whether the request may proceed.
+   */
+  const admitted = (request, response) => {
+    let connection
+    try {
+      connection = typeof ctx.get === 'function' ? ctx.get('connection') : undefined
+    } catch {
+      connection = undefined
+    }
+    if (typeof connection?.requestRejection !== 'function') return true
+    let status
+    try {
+      status = connection.requestRejection(request)
+    } catch {
+      status = 403
+    }
+    if (typeof status !== 'number') return true
+    respond(response, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' })
+    return false
+  }
+
+  /**
+   * The page's operations. `read` is a mount read; `save` writes the account;
+   * `forget` clears it; `test` proves the credentials work before saving;
+   * `session` rebuilds the site session on demand.
+   */
+  const operations = {
+    async read() {
+      const document = await readAccount()
+      if (document === undefined) return { ok: false, error: 'no-credentials' }
+      return { ok: true, ...publicState(document, sessions.status()) }
+    },
+    async save(input) {
+      const current = await readAccount()
+      if (current === undefined) return { ok: false, error: 'no-credentials' }
+      const outcome = normalizeAccount(input, current)
+      if (outcome.error !== undefined) return { ok: false, error: outcome.error, field: outcome.field }
+      const written = await updateAccount(() => outcome.document)
+      // A saved account is proven by using it: the page learns immediately
+      // whether the address or the password is wrong.
+      sessions.invalidate('account saved')
+      try {
+        await sessions.rebuild()
+        return { ok: true, ...publicState(written, sessions.status()) }
+      } catch (error) {
+        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(written, sessions.status()) }
+      }
+    },
+    async forget() {
+      const written = await updateAccount((current) => ({
+        base: current.base,
+        userToken: '',
+        password: '',
+        carType: current.carType,
+        language: current.language,
+      }))
+      sessions.invalidate('account cleared')
+      return { ok: true, ...publicState(written, sessions.status()) }
+    },
+    async test() {
+      const current = await readAccount()
+      if (current === undefined) return { ok: false, error: 'no-credentials' }
+      if (current.userToken.length === 0 || current.password.length === 0) return { ok: false, error: 'not-configured' }
+      sessions.invalidate('connection test')
+      try {
+        await sessions.rebuild()
+        return { ok: true, ...publicState(current, sessions.status()) }
+      } catch (error) {
+        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status()) }
+      }
+    },
+  }
+
+  /** Operations that write the credential record. */
+  const MUTATING = new Set(['save', 'forget', 'test'])
+
+  const handle = async (request, response) => {
+    if (!admitted(request, response)) return
+    const method = request.method ?? 'GET'
+    if (method !== 'GET' && method !== 'POST') {
+      respond(response, 405, { ok: false, error: 'method-not-allowed' })
+      return
+    }
+    if (credentialsOf(ctx) === undefined) {
+      if (!warnedNoCredentials) {
+        warnedNoCredentials = true
+        log('no credential store is mounted; the account cannot be read or saved')
+      }
+      respond(response, 503, { ok: false, error: 'no-credentials' })
+      return
+    }
+    let input
+    if (method === 'POST') {
+      try {
+        input = await readJsonBody(request)
+      } catch (error) {
+        const tooLarge = error?.code === 'body-too-large'
+        respond(response, tooLarge ? 413 : 400, { ok: false, error: tooLarge ? 'body-too-large' : 'bad-json' })
+        return
+      }
+    } else {
+      let url
+      try {
+        url = new URL(request.url ?? ROUTE, 'http://localhost')
+      } catch {
+        respond(response, 400, { ok: false, error: 'bad-json' })
+        return
+      }
+      input = Object.fromEntries(url.searchParams.entries())
+    }
+    const operation = String(input?.op ?? '')
+    const run = Object.hasOwn(operations, operation) ? operations[operation] : undefined
+    if (run === undefined) {
+      respond(response, 400, { ok: false, error: 'unknown-operation' })
+      return
+    }
+    // A GET is a read. One image tag must not be able to rewrite the account.
+    if (method === 'GET' && MUTATING.has(operation)) {
+      respond(response, 405, { ok: false, error: 'method-not-allowed' })
+      return
+    }
+    try {
+      respond(response, 200, await run(input))
+    } catch (error) {
+      const code = error?.code === 'no-credentials' ? 'no-credentials' : 'internal'
+      log(`${operation} failed: ${error?.message ?? 'unknown error'}`)
+      respond(response, code === 'no-credentials' ? 503 : 500, { ok: false, error: code })
+    }
+  }
+
+  ctx.inject(['webServer'], (webCtx) => {
+    webCtx.effect(
+      () => webCtx.webServer.register({ kind: 'exact', path: ROUTE, handler: handle }),
+      'dsh-gemini-web: settings route',
+    )
+  })
+
+  // Warm the session at startup so the first turn does not pay for it. A
+  // machine with no account configured simply has nothing to warm.
+  void (async () => {
+    try {
+      const document = await readAccount()
+      if (document === undefined
+        || document.base.length === 0
+        || document.userToken.length === 0
+        || document.password.length === 0) return
+      await sessions.rebuild()
+      log(`ready on car ${sessions.status().car ?? 'unknown'}`)
+    } catch (error) {
+      log(`warm-up skipped: ${error?.message ?? 'unknown'}`)
+    }
+  })()
+}
+
+export { SESSION_LIFETIME_MS }

@@ -1,0 +1,71 @@
+/**
+ * Failures that survive the Harness boundary without importing it.
+ *
+ * A bundle installed from GitHub resolves no `@deepseek-ai/*` package, and the
+ * published copies are different module instances than the running Host's, so
+ * `instanceof` cannot be relied on anyway. The runtime's own normalization
+ * reads cross-package errors through own data properties — an own `failure`
+ * snapshot plus an own `code` that agrees with it — and keeps that code.
+ *
+ * These errors carry exactly those two properties, so a failure raised here
+ * reaches the agent loop as its real class instead of `UNKNOWN`. A browser-
+ * facing page also reads `code`, which is why it is a short stable string.
+ *
+ * @module dsh-gemini-web/failure
+ */
+
+/** Failure codes this plugin raises, spelled as the Harness spells them. */
+export const CODES = {
+  /** No site address or account has been configured yet. */
+  CONFIG: 'MISSING_CREDENTIAL',
+  /** The site refused the configured account. */
+  AUTH: 'AUTH',
+  /** The account has no usable car left. */
+  NO_CAR: 'SERVER',
+  /** The site answered, but with nothing usable. */
+  EMPTY: 'EMPTY_RESPONSE',
+  /** The site stopped talking mid-answer. */
+  TRANSPORT: 'TRANSPORT',
+  /** The site's own quota stop. */
+  QUOTA: 'QUOTA',
+  /** Anything the site reported that this adapter cannot classify. */
+  SERVER: 'SERVER',
+  UNKNOWN: 'UNKNOWN',
+}
+
+/**
+ * The error this plugin raises.
+ *
+ * `code` and `failure` deliberately duplicate the message: `code` is what a
+ * browser page switches on, `failure` is the snapshot the Harness keeps.
+ */
+export class GeminiWebError extends Error {
+  /**
+   * @param {string} message - what failed, in words.
+   * @param {string} code - a {@link CODES} value, or a `HTTP_<status>` code.
+   * @param {{ cause?: unknown, retryable?: boolean }} [options] - failure detail.
+   */
+  constructor(message, code, options = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause })
+    this.name = 'GeminiWebError'
+    /** Stable, machine-routable class. */
+    this.code = code
+    /** The snapshot the Harness reads across a package boundary. */
+    this.failure = { message, code }
+    /** Whether repeating the identical request can succeed. */
+    this.retryable = options.retryable === true
+  }
+}
+
+/**
+ * Classify a caught value as a failure that can be rethrown across the boundary.
+ * @param {unknown} error - the caught value.
+ * @param {string} fallback - the code to use when the value carries none.
+ * @returns {GeminiWebError} the classified failure.
+ */
+export function asFailure(error, fallback = CODES.UNKNOWN) {
+  if (error instanceof GeminiWebError) return error
+  const message = error?.message ?? 'Gemini-Web request failed'
+  const code = typeof error?.code === 'string' && Object.values(CODES).includes(error.code) ? error.code : fallback
+  return new GeminiWebError(message, code, { cause: error, retryable: error?.retryable === true })
+}
