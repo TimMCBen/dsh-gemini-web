@@ -1267,6 +1267,63 @@ await check('streamTurn polls hNvQHb for async video_generation turns and falls 
   assert.equal(timedOut.media.length, 0)
 })
 
+await check('pollPendingTurn fast-exits on non-retryable 4xx, RPC error frames, HTML login wall, and repeated transient errors', async () => {
+  const asyncFrame = () => {
+    const inner = JSON.stringify([null, ['c_vid2', 'r_vid2'], { 7: ['正在生成视频，请稍候。', ['video_generation']], 44: true }])
+    const outer = JSON.stringify([['wrb.fr', null, inner]])
+    return `)]}'\n${outer.length}\n${outer}\n`
+  }
+  const session = { base: BASE, cookies: ['SID=1'], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
+
+  // 1. HTTP 400 exits on the first poll instead of spinning until pollTimeoutMs, and uses limit=2.
+  let polls400 = 0
+  let seenReqBody = ''
+  const site400 = createSiteClient(async (url, init) => {
+    if (String(url).includes('StreamGenerate')) return upstreamResponse([asyncFrame()])
+    polls400++
+    seenReqBody = String(init?.body ?? '')
+    return new Response(')]}\'\n\n[["er",null,null,null,null,400]]', { status: 400 })
+  })
+  const res400 = await site400.streamTurn(session, { inner: [], mode: 6, level: 0, language: 'zh-CN' }, undefined, undefined, { pollIntervalMs: 1, pollTimeoutMs: 60_000 })
+  assert.equal(polls400, 1, 'HTTP 400 should exit after 1 poll')
+  const hnvPayload = JSON.parse(JSON.parse(new URLSearchParams(seenReqBody).get('f.req'))[0][0][1])
+  assert.equal(hnvPayload[0], 'c_vid2')
+  assert.equal(hnvPayload[1], 2, 'hNvQHb requests 2 newest turns instead of 10')
+  assert.equal(res400.text, '正在生成视频，请稍候。')
+
+  // 2. HTTP 200 carrying an er or wrb.fr error frame exits on the first poll.
+  let pollsEr = 0
+  const siteEr = createSiteClient(async (url) => {
+    if (String(url).includes('StreamGenerate')) return upstreamResponse([asyncFrame()])
+    pollsEr++
+    return new Response(')]}\'\n\n[["wrb.fr","hNvQHb",null,null,null,[1003]]]', { status: 200, headers: { 'content-type': 'application/json' } })
+  })
+  const resEr = await siteEr.streamTurn(session, { inner: [], mode: 6, level: 0, language: 'zh-CN' }, undefined, undefined, { pollIntervalMs: 1, pollTimeoutMs: 60_000 })
+  assert.equal(pollsEr, 1, 'non-transient wrb.fr error exits after 1 poll')
+  assert.equal(resEr.text, '正在生成视频，请稍候。')
+
+  // 3. HTML login wall throws AUTH immediately.
+  const siteHtml = createSiteClient(async (url) => {
+    if (String(url).includes('StreamGenerate')) return upstreamResponse([asyncFrame()])
+    return new Response('<html>login</html>', { status: 200, headers: { 'content-type': 'text/html' } })
+  })
+  await assert.rejects(
+    () => siteHtml.streamTurn(session, { inner: [], mode: 6, level: 0, language: 'zh-CN' }, undefined, undefined, { pollIntervalMs: 1, pollTimeoutMs: 60_000 }),
+    (err) => err?.code === CODES.AUTH,
+  )
+
+  // 4. Consecutive transient HTTP 429s exit after MAX_POLL_ERRORS (3) polls instead of waiting 240s.
+  let polls429 = 0
+  const site429 = createSiteClient(async (url) => {
+    if (String(url).includes('StreamGenerate')) return upstreamResponse([asyncFrame()])
+    polls429++
+    return new Response('rate limited', { status: 429 })
+  })
+  const res429 = await site429.streamTurn(session, { inner: [], mode: 6, level: 0, language: 'zh-CN' }, undefined, undefined, { pollIntervalMs: 1, pollTimeoutMs: 60_000 })
+  assert.equal(polls429, 3, 'transient 429 exits after 3 consecutive failures')
+  assert.equal(res429.text, '正在生成视频，请稍候。')
+})
+
 await check('streamTurn strips suffixed placeholders and whitespace-only remnants, and handles card_content fallback', async () => {
   const candidate = []
   candidate[0] = 'rc_card'

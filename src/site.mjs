@@ -762,6 +762,9 @@ export function extractMedia(candidate, ids = {}) {
  * @param {AbortSignal} [signal] - cancellation.
  * @returns {Promise<{ text: string, steps: string[], conv?: string, resp?: string, rcid?: string, media: ReturnType<typeof extractMedia> }>} the settled turn.
  */
+/** Maximum consecutive transient poll failures before aborting `hNvQHb` polling early. */
+const MAX_POLL_ERRORS = 3
+
 /**
  * Poll `batchexecute` (`hNvQHb`) until an asynchronous generation turn (e.g. Veo
  * video) settles with answer text or generated media.
@@ -772,6 +775,7 @@ async function pollPendingTurn(session, { conv, resp, language }, signal, option
   const pollTimeoutMs = options.pollTimeoutMs ?? ASYNC_POLL_TIMEOUT_MS
   const fetchImpl = options.fetch
   const startedAt = Date.now()
+  let consecutiveErrors = 0
   for (;;) {
     await sleep(pollIntervalMs, signal)
     signal?.throwIfAborted()
@@ -792,41 +796,72 @@ async function pollPendingTurn(session, { conv, resp, language }, signal, option
         },
         body: new URLSearchParams({
           at: tokens.at,
-          'f.req': JSON.stringify([[['hNvQHb', JSON.stringify([conv, 10, null, 1, [1], [4], null, 1]), null, 'generic']]]),
+          // Fetch only the 2 newest turns instead of 10 (avoids downloading multi-MB history every 5s).
+          'f.req': JSON.stringify([[['hNvQHb', JSON.stringify([conv, 2, null, 1, [1], [4], null, 1]), null, 'generic']]]),
         }).toString(),
       }, { tries: 2, timeoutMs: 25_000, ...fetchImpl ? { fetch: fetchImpl } : {} })
     } catch (error) {
       if (signal?.aborted) throw error
       if (!isRetryable(error)) throw error
-      if (Date.now() - startedAt >= pollTimeoutMs) return undefined
+      if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined
       continue
     }
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel?.().catch(() => {})
       throw new GeminiWebError(`hNvQHb unauthorized (HTTP ${response.status})`, CODES.AUTH)
     }
-    if (response.ok) {
-      const raw = await response.text()
-      let parsed
-      const scan = createFrameScanner((frame) => {
-        for (const row of frame) {
-          if (Array.isArray(row) && row[0] === 'wrb.fr' && row[1] === 'hNvQHb' && typeof row[2] === 'string') {
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {})
+      // Non-retryable 4xx (e.g. HTTP 400 er frame / 404) will not recover by polling for 240s.
+      if (response.status !== 408 && response.status !== 429 && response.status < 500) return undefined
+      if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined
+      continue
+    }
+    const rawType = String(response.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase()
+    if (rawType === 'text/html' || rawType === 'application/xhtml+xml') {
+      await response.body?.cancel?.().catch(() => {})
+      throw new GeminiWebError('hNvQHb returned HTML instead of RPC response (session may have expired)', CODES.AUTH)
+    }
+    const raw = await response.text()
+    let parsed
+    let rpcError
+    const scan = createFrameScanner((frame) => {
+      for (const row of frame) {
+        if (!Array.isArray(row)) continue
+        if (row[0] === 'er') {
+          rpcError = { code: typeof row[5] === 'number' ? row[5] : 0, er: true }
+          continue
+        }
+        if (row[0] === 'wrb.fr' && row[1] === 'hNvQHb') {
+          if (typeof row[2] === 'string') {
             try { parsed = JSON.parse(row[2]) } catch { /* ignore malformed row */ }
+          } else if (Array.isArray(row[5]) && typeof row[5][0] === 'number') {
+            rpcError = { code: row[5][0], er: false }
           }
         }
-      })
-      scan(raw)
-      const turns = Array.isArray(parsed?.[0]) ? parsed[0] : []
-      const turn = (resp ? turns.find((t) => t?.[0]?.[1] === resp) : undefined) ?? turns[0]
-      const candidate = turn?.[3]?.[0]?.[0]
-      if (Array.isArray(candidate)) {
-        const rcid = typeof candidate[0] === 'string' && candidate[0].length > 0 ? candidate[0] : undefined
-        const text = answerOf(candidate)
-        const media = extractMedia(candidate, { cid: conv, rid: resp, rcid })
-        if (media.length > 0 || text.length > 0) return { text, media, rcid }
       }
-    } else {
-      await response.body?.cancel?.().catch(() => {})
+    })
+    scan(raw)
+    if (parsed === undefined) {
+      if (rpcError !== undefined) {
+        if (rpcError.code === 401 || rpcError.code === 403) {
+          throw new GeminiWebError(`hNvQHb upstream error ${rpcError.code}`, CODES.AUTH)
+        }
+        const transient = rpcError.code === 429 || rpcError.code === CODE_RATE_LIMIT || rpcError.code === CODE_TRANSIENT || (rpcError.code >= 500 && rpcError.code < 600)
+        if (!transient) return undefined
+      }
+      if (++consecutiveErrors >= MAX_POLL_ERRORS || Date.now() - startedAt >= pollTimeoutMs) return undefined
+      continue
+    }
+    consecutiveErrors = 0
+    const turns = Array.isArray(parsed?.[0]) ? parsed[0] : []
+    const turn = (resp ? turns.find((t) => t?.[0]?.[1] === resp) : undefined) ?? turns[0]
+    const candidate = turn?.[3]?.[0]?.[0]
+    if (Array.isArray(candidate)) {
+      const rcid = typeof candidate[0] === 'string' && candidate[0].length > 0 ? candidate[0] : undefined
+      const text = answerOf(candidate)
+      const media = extractMedia(candidate, { cid: conv, rid: resp, rcid })
+      if (media.length > 0 || text.length > 0) return { text, media, rcid }
     }
     if (Date.now() - startedAt >= pollTimeoutMs) return undefined
   }
