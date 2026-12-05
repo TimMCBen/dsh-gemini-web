@@ -56,6 +56,19 @@ window.__ModuleLoader__.load({
       sessionNone: '还没有建立会话',
       sessionExpires: '有效期至',
       sessionHint: '登录状态会保留并在后台续期，正常情况下只登录一次。',
+      carsTitle: '可用车道',
+      carsLoad: '查看可用车道',
+      carsRefresh: '刷新车道',
+      carsLoading: '正在获取可用车道…',
+      carsEmpty: '当前没有可用车道。',
+      carsCurrent: '当前',
+      carsCooldown: '冷却中',
+      carsSwitch: '切换',
+      carsSwitching: '切换中…',
+      carsQuota5h: '5小时',
+      carsQuota7d: '7天',
+      carsSwitched: '已切换到车道 {car}。',
+      carsHint: '手动选择仅切换当前会话车道；如遇限流、配额不足或故障，仍会自动换车。',
       statusOk: '连接正常，模型已可用。',
       modelsHint: '在聊天界面的模型选择器里选择 Gemini-Web 的模型即可使用。',
       limitsTitle: '模型窗口',
@@ -74,6 +87,11 @@ window.__ModuleLoader__.load({
       errMaxTokensExceedsWindow: '输出窗口不能大于总窗口',
       errLoginFailed: '连接失败：{reason}',
       errLoginFailedBare: '连接失败',
+      errCarsFailed: '获取车道失败：{reason}',
+      errCarsFailedBare: '获取车道失败',
+      errCarSwitchFailed: '切换车道失败：{reason}',
+      errCarSwitchFailedBare: '切换车道失败',
+      errCarRequired: '请选择要切换的车道',
       errNotConfigured: '请先填写完整账号',
       errNoCredentials: '本机没有可用的凭据库，账号无法读取或保存',
       errNetwork: '无法连接本机服务',
@@ -108,6 +126,19 @@ window.__ModuleLoader__.load({
       sessionNone: 'No session yet',
       sessionExpires: 'Valid until',
       sessionHint: 'The login is kept and refreshed in the background, so it normally happens once.',
+      carsTitle: 'Available cars',
+      carsLoad: 'View available cars',
+      carsRefresh: 'Refresh',
+      carsLoading: 'Loading available cars…',
+      carsEmpty: 'No available cars right now.',
+      carsCurrent: 'Current',
+      carsCooldown: 'Cooldown',
+      carsSwitch: 'Switch',
+      carsSwitching: 'Switching…',
+      carsQuota5h: '5h',
+      carsQuota7d: '7d',
+      carsSwitched: 'Switched to car {car}.',
+      carsHint: 'Manual selection only switches the current session car; automatic failover still applies on rate limits, quota exhaustion, or errors.',
       statusOk: 'Connected. The models are ready to use.',
       modelsHint: 'Pick a Gemini-Web model in the chat model selector to start.',
       limitsTitle: 'Model window',
@@ -126,6 +157,11 @@ window.__ModuleLoader__.load({
       errMaxTokensExceedsWindow: 'Max output tokens cannot exceed context window',
       errLoginFailed: 'Could not connect: {reason}',
       errLoginFailedBare: 'Could not connect',
+      errCarsFailed: 'Could not load cars: {reason}',
+      errCarsFailedBare: 'Could not load cars',
+      errCarSwitchFailed: 'Could not switch car: {reason}',
+      errCarSwitchFailedBare: 'Could not switch car',
+      errCarRequired: 'Select a car to switch to',
       errNotConfigured: 'Fill in the whole account first',
       errNoCredentials: 'No credential store is available on this machine, so the account cannot be read or saved',
       errNetwork: 'Cannot reach the local service',
@@ -144,6 +180,9 @@ window.__ModuleLoader__.load({
       'max-tokens-invalid': 'errMaxTokensInvalid',
       'max-tokens-exceeds-window': 'errMaxTokensExceedsWindow',
       'login-failed': 'errLoginFailedBare',
+      'cars-failed': 'errCarsFailedBare',
+      'car-switch-failed': 'errCarSwitchFailedBare',
+      'car-required': 'errCarRequired',
       'not-configured': 'errNotConfigured',
       'no-credentials': 'errNoCredentials',
       network: 'errNetwork',
@@ -293,6 +332,41 @@ window.__ModuleLoader__.load({
   font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 12px;
 }
+.gmw-carsSection {
+  display: flex; flex-direction: column; gap: 10px;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+.gmw-carsHead { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.gmw-carsTitle { font-size: 12px; line-height: 18px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
+.gmw-btnSmall { height: 26px; padding: 0 10px; font-size: 12px; line-height: 18px; }
+.gmw-carList { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+.gmw-carRow {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+}
+.gmw-carRow[data-active="true"] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 35%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 6%, var(--dsw-alias-bg-base));
+}
+.gmw-carInfo { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.gmw-carMeta { display: flex; align-items: center; gap: 10px; flex: none; }
+.gmw-carQuota { font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary); }
+.gmw-carTag {
+  display: inline-flex; align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  font-size: 11px; line-height: 16px;
+  color: var(--dsw-alias-label-secondary);
+}
+.gmw-carTag[data-tone="active"] {
+  color: var(--dsw-alias-state-success-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 35%, transparent);
+}
 `
 
     /**
@@ -366,12 +440,22 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** The session card: whether a login is held and until when. */
-    function SessionCard({ t, state }) {
+    /** Format compact quota text for one car row. */
+    function carQuotaText(t, car) {
+      const parts = []
+      if (typeof car.fiveHourRemaining === 'number') parts.push(`${t('carsQuota5h')} ${car.fiveHourRemaining}%`)
+      if (typeof car.weeklyRemaining === 'number') parts.push(`${t('carsQuota7d')} ${car.weeklyRemaining}%`)
+      return parts.join(' · ')
+    }
+
+    /** The session card: whether a login is held, until when, and available cars. */
+    function SessionCard({ t, state, cars, carsLoading, switchingCar, carsErrorText, carsNotice, disabled, onLoadCars, onSelectCar }) {
       const session = state?.session
       // A held session that has already passed its expiry is not live, whatever
       // the Host said when the page last read it.
       const live = session?.live === true && !(typeof session.expires === 'number' && session.expires <= Date.now())
+      const configured = state?.configured === true
+      const now = Date.now()
       return h('div', { className: 'gmw-card' },
         h('div', { className: 'gmw-cardHead' },
           h('div', { className: 'gmw-cardTitle' }, t('sessionTitle')),
@@ -395,6 +479,54 @@ window.__ModuleLoader__.load({
             )
           : h('p', { className: 'gmw-intro' }, t('sessionNone')),
         h('p', { className: 'gmw-hint' }, t('sessionHint')),
+        configured
+          ? h('div', { className: 'gmw-carsSection' },
+              h('div', { className: 'gmw-carsHead' },
+                h('span', { className: 'gmw-carsTitle' },
+                  Array.isArray(cars) ? `${t('carsTitle')} (${cars.length})` : t('carsTitle'),
+                ),
+                h('button', {
+                  type: 'button',
+                  className: 'gmw-btn gmw-btnSmall',
+                  disabled: disabled || carsLoading || switchingCar !== undefined,
+                  onClick: onLoadCars,
+                }, carsLoading ? t('carsLoading') : (Array.isArray(cars) ? t('carsRefresh') : t('carsLoad'))),
+              ),
+              carsErrorText === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'error', role: 'alert' }, carsErrorText),
+              carsNotice === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t('carsSwitched').replace('{car}', carsNotice)),
+              Array.isArray(cars)
+                ? (cars.length === 0
+                    ? h('p', { className: 'gmw-hint' }, t('carsEmpty'))
+                    : h('div', { className: 'gmw-carList', role: 'list' },
+                        ...cars.map((car) => {
+                          const active = live && session?.car === car.carId
+                          const cooling = typeof car.cooldownUntil === 'number' && car.cooldownUntil > now
+                          const quota = carQuotaText(t, car)
+                          const isSwitching = switchingCar === car.carId
+                          return h('div', { key: car.carId, className: 'gmw-carRow', role: 'listitem', 'data-active': String(active) },
+                            h('div', { className: 'gmw-carInfo' },
+                              h('code', { className: 'gmw-code' }, car.carId),
+                              active ? h('span', { className: 'gmw-carTag', 'data-tone': 'active' }, t('carsCurrent')) : null,
+                              cooling ? h('span', { className: 'gmw-carTag' }, t('carsCooldown')) : null,
+                            ),
+                            h('div', { className: 'gmw-carMeta' },
+                              quota.length > 0 ? h('span', { className: 'gmw-carQuota' }, quota) : null,
+                              active
+                                ? null
+                                : h('button', {
+                                    type: 'button',
+                                    className: 'gmw-btn gmw-btnSmall',
+                                    disabled: disabled || switchingCar !== undefined,
+                                    onClick: () => onSelectCar(car.carId),
+                                  }, isSwitching ? t('carsSwitching') : t('carsSwitch')),
+                            ),
+                          )
+                        }),
+                      ))
+                : null,
+              h('p', { className: 'gmw-hint' }, t('carsHint')),
+            )
+          : null,
       )
     }
 
@@ -418,11 +550,19 @@ window.__ModuleLoader__.load({
       const [limitsError, setLimitsError] = React.useState(undefined)
       const [limitsNotice, setLimitsNotice] = React.useState(undefined)
       const [loadFailure, setLoadFailure] = React.useState(undefined)
+      const [cars, setCars] = React.useState(undefined)
+      const [carsLoading, setCarsLoading] = React.useState(false)
+      const [switchingCar, setSwitchingCar] = React.useState(undefined)
+      const [carsError, setCarsError] = React.useState(undefined)
+      const [carsNotice, setCarsNotice] = React.useState(undefined)
       // A ref, not the `busy` state: two clicks land in the same tick, before any
       // re-render can disable the button, and each would start a full login.
       const busyRef = React.useRef(false)
+      const switchingCarRef = React.useRef(false)
+      const carsLoadedRef = React.useRef(false)
       const dirtyRef = React.useRef(false)
       const loadRef = React.useRef(undefined)
+      const carsLoadRef = React.useRef(undefined)
       const aliveRef = React.useRef(true)
 
       /** Put the Host's answer on the page. */
@@ -441,6 +581,30 @@ window.__ModuleLoader__.load({
         return true
       }, [])
 
+      /** Fetch currently available cars from the Host without blocking account edits. */
+      const loadCars = React.useCallback(async () => {
+        carsLoadRef.current?.abort()
+        const controller = new AbortController()
+        carsLoadRef.current = controller
+        setCarsLoading(true)
+        setCarsError(undefined)
+        try {
+          const body = await callHost({ op: 'listCars' }, controller.signal)
+          if (!aliveRef.current || body.error === 'cancelled') return
+          if (body.ok !== true) {
+            setCarsError(body)
+            return
+          }
+          adopt(body, true)
+          if (Array.isArray(body.cars)) {
+            setCars(body.cars.filter((car) => car && typeof car.carId === 'string'))
+            carsLoadedRef.current = true
+          }
+        } finally {
+          if (aliveRef.current && carsLoadRef.current === controller) setCarsLoading(false)
+        }
+      }, [adopt])
+
       /** Re-read the Host's view of this machine. */
       const load = React.useCallback(async (preserveDirty = false) => {
         loadRef.current?.abort()
@@ -454,7 +618,11 @@ window.__ModuleLoader__.load({
         }
         setLoadFailure(undefined)
         adopt(body, preserveDirty && dirtyRef.current)
-      }, [adopt])
+        const live = body.session?.live === true && !(typeof body.session?.expires === 'number' && body.session.expires <= Date.now())
+        if (body.configured === true && live && !carsLoadedRef.current) {
+          void loadCars()
+        }
+      }, [adopt, loadCars])
 
       React.useEffect(() => {
         aliveRef.current = true
@@ -470,6 +638,7 @@ window.__ModuleLoader__.load({
         return () => {
           aliveRef.current = false
           loadRef.current?.abort()
+          carsLoadRef.current?.abort()
           if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
         }
       }, [load])
@@ -509,6 +678,31 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const selectCar = async (carId) => {
+        if (switchingCarRef.current || busyRef.current) return
+        switchingCarRef.current = true
+        setSwitchingCar(carId)
+        setCarsError(undefined)
+        setCarsNotice(undefined)
+        try {
+          const body = await callHost({ op: 'selectCar', carId })
+          if (!aliveRef.current) return
+          if (body.ok !== true) {
+            if (typeof body.configured === 'boolean') setState(pickState(body))
+            setCarsError(body)
+            return
+          }
+          adopt(body, true)
+          setCars((prev) => Array.isArray(prev)
+            ? prev.map((car) => (car.carId === carId ? { ...car, cooldownUntil: null } : car))
+            : prev)
+          setCarsNotice(carId)
+        } finally {
+          switchingCarRef.current = false
+          if (aliveRef.current) setSwitchingCar(undefined)
+        }
+      }
+
       const submit = (event) => {
         event.preventDefault()
         // The Host validates too; this only saves a round trip on the obvious,
@@ -517,7 +711,11 @@ window.__ModuleLoader__.load({
         if (!/^https?:\/\//i.test(base.trim())) { setError({ error: 'base-invalid', field: 'base' }); return }
         if (userToken.trim().length === 0) { setError({ error: 'user-token-required', field: 'userToken' }); return }
         if (password.length === 0 && state?.hasPassword !== true) { setError({ error: 'password-required', field: 'password' }); return }
-        void run('save', { base, userToken, password }, () => setNotice('statusOk'))
+        void run('save', { base, userToken, password }, () => {
+          setNotice('statusOk')
+          setCarsNotice(undefined)
+          void loadCars()
+        })
       }
 
       const submitLimits = (event) => {
@@ -535,9 +733,16 @@ window.__ModuleLoader__.load({
         const key = ERROR_KEY[body.error]
         // The Host's own sentence carries the site's reason (a wrong password,
         // a refused car), which is far more useful than a generic line.
-        if (body.error === 'login-failed' && typeof body.message === 'string') {
+        const reasonKey = body.error === 'login-failed'
+          ? 'errLoginFailed'
+          : body.error === 'cars-failed'
+            ? 'errCarsFailed'
+            : body.error === 'car-switch-failed'
+              ? 'errCarSwitchFailed'
+              : undefined
+        if (reasonKey !== undefined && typeof body.message === 'string') {
           const reason = body.message.replace(/\s+/g, ' ').trim().slice(0, REASON_MAX_CHARS)
-          if (reason.length > 0) return t('errLoginFailed').replace('{reason}', reason)
+          if (reason.length > 0) return t(reasonKey).replace('{reason}', reason)
         }
         return key === undefined ? t('errGeneric') : t(key)
       }
@@ -572,7 +777,18 @@ window.__ModuleLoader__.load({
           h('h2', { className: 'gmw-title' }, t('title')),
           h('p', { className: 'gmw-intro' }, t('intro')),
         ),
-        h(SessionCard, { t, state }),
+        h(SessionCard, {
+          t,
+          state,
+          cars,
+          carsLoading,
+          switchingCar,
+          carsErrorText: errorText(carsError),
+          carsNotice,
+          disabled: busy !== undefined,
+          onLoadCars: () => { setCarsNotice(undefined); void loadCars() },
+          onSelectCar: (carId) => void selectCar(carId),
+        }),
         // Native URL validation would fire its own untranslated bubble before the
         // page's own messages could, so the form is validated here instead.
         h('form', { className: 'gmw-card', onSubmit: submit, noValidate: true },
@@ -608,12 +824,22 @@ window.__ModuleLoader__.load({
             }, busy === 'save' ? t('saving') : t('save')),
             h('button', {
               type: 'button', className: 'gmw-btn', disabled: busy !== undefined || !configured,
-              onClick: () => void run('test', {}, () => setNotice('statusOk')),
+              onClick: () => void run('test', {}, () => {
+                setNotice('statusOk')
+                setCarsNotice(undefined)
+                void loadCars()
+              }),
             }, busy === 'test' ? t('testing') : t('test')),
             configured
               ? h('button', {
                   type: 'button', className: 'gmw-btn gmw-btnDanger', disabled: busy !== undefined,
-                  onClick: () => void run('forget', {}),
+                  onClick: () => void run('forget', {}, () => {
+                    carsLoadRef.current?.abort()
+                    carsLoadedRef.current = false
+                    setCars(undefined)
+                    setCarsError(undefined)
+                    setCarsNotice(undefined)
+                  }),
                 }, busy === 'forget' ? t('forgetting') : t('forget'))
               : null,
           ),

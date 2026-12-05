@@ -584,10 +584,43 @@ export function apply(ctx, config) {
         return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status()) }
       }
     },
+    async listCars() {
+      const current = await readAccount()
+      if (current === undefined) return { ok: false, error: 'no-credentials' }
+      if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
+        return { ok: false, error: 'not-configured' }
+      }
+      try {
+        const cars = await sessions.listAvailableCars(
+          AbortSignal.any([lifecycle.signal, AbortSignal.timeout(LOGIN_DEADLINE_MS)]),
+        )
+        return { ok: true, cars, ...publicState(current, sessions.status()) }
+      } catch (error) {
+        return { ok: false, error: 'cars-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status()) }
+      }
+    },
+    async selectCar(input) {
+      const current = await readAccount()
+      if (current === undefined) return { ok: false, error: 'no-credentials' }
+      if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
+        return { ok: false, error: 'not-configured' }
+      }
+      const carId = typeof input?.carId === 'string' ? input.carId.trim() : ''
+      if (carId.length === 0) return { ok: false, error: 'car-required' }
+      try {
+        await sessions.selectCar(
+          carId,
+          AbortSignal.any([lifecycle.signal, AbortSignal.timeout(LOGIN_DEADLINE_MS)]),
+        )
+        return { ok: true, ...publicState(current, sessions.status()) }
+      } catch (error) {
+        return { ok: false, error: 'car-switch-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status()) }
+      }
+    },
   }
 
-  /** Operations that write the credential record. */
-  const MUTATING = new Set(['save', 'saveLimits', 'forget', 'test'])
+  /** Operations that write the credential record or mutate the active session. */
+  const MUTATING = new Set(['save', 'saveLimits', 'forget', 'test', 'selectCar'])
 
   const handle = async (request, response) => {
     if (!admitted(request, response)) return

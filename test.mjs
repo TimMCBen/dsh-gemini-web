@@ -2705,6 +2705,82 @@ await check('compaction call stays isolated from main thread and post-compaction
   assert.ok(bodies[2].includes('You can call these tools:'), 'restored tools preamble on new thread')
 })
 
+console.log('manual car listing and selection')
+
+await check('listAvailableCars reuses cookies, reports quotas/cooldown, and selectCar preserves auto-switch', async () => {
+  let logins = 0
+  let rebuilds = 0
+  let persisted
+  let failCar = undefined
+  let expireOnce = false
+  const account = { base: 'https://x.test', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }
+  const site = {
+    login: async () => { logins++; return [`SID=login-${logins}`] },
+    listCars: async (_base, cookies) => {
+      if (expireOnce && cookies.includes('SID=login-1')) {
+        expireOnce = false
+        throw new GeminiWebError('expired', CODES.AUTH)
+      }
+      return [
+        { carID: 'car-a', status: 1, clears_in_usage: 0, isUltra: false, usage: { five_hour: { remaining_percent: 90 }, weekly: { remaining_percent: 80 } } },
+        { carID: 'car-b', status: 1, clears_in_usage: 0, isUltra: false, usage: { five_hour: { remaining_percent: 60 }, weekly: { remaining_percent: 70 } } },
+        { carID: 'car-ultra', status: 1, clears_in_usage: 0, isUltra: true },
+      ]
+    },
+    enterCar: async (_base, cookies, carId) => {
+      if (carId === failCar) throw new GeminiWebError(`car ${carId} refused`, CODES.SERVER)
+      return [...cookies, `CAR=${carId}`]
+    },
+    pageTokens: async (_base, cookies) => ({ tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies }),
+  }
+  const mgr = new SessionManager({
+    site,
+    readAccount: async () => account,
+    writeSnapshot: async (snap) => { persisted = snap },
+    onRebuild: () => { rebuilds++ },
+  })
+  const initial = await mgr.ensure()
+  assert.equal(initial.carId, 'car-a')
+  assert.equal(logins, 1)
+
+  // Cooldown car-b and list available cars without re-logging in.
+  mgr.discardCar('car-b', 60_000)
+  const cars = await mgr.listAvailableCars()
+  assert.equal(logins, 1)
+  assert.deepEqual(cars.map((c) => c.carId), ['car-a', 'car-b'])
+  assert.equal(cars[0].fiveHourRemaining, 90)
+  assert.equal(cars[0].weeklyRemaining, 80)
+  assert.equal(cars[0].cooldownUntil, null)
+  assert.ok(typeof cars[1].cooldownUntil === 'number' && cars[1].cooldownUntil > Date.now())
+
+  // Failed manual switch keeps the existing live session intact.
+  failCar = 'car-b'
+  await assert.rejects(() => mgr.selectCar('car-b'), /car car-b refused/)
+  assert.equal(mgr.status().car, 'car-a')
+  assert.equal(mgr.live, true)
+
+  // Successful manual switch enters car-b, clears its cooldown, notifies onRebuild, and persists.
+  failCar = undefined
+  const switched = await mgr.selectCar('car-b')
+  assert.equal(switched.carId, 'car-b')
+  assert.equal(mgr.status().car, 'car-b')
+  assert.equal(persisted.carId, 'car-b')
+  assert.equal(rebuilds, 1)
+  assert.equal(mgr.deadCars().has('car-b'), false)
+
+  // Subsequent auto-switch after a failure on car-b still switches to car-a freely.
+  mgr.invalidate('quota hit', switched)
+  mgr.discardCar('car-b', 60_000)
+  const autoSwitched = await mgr.rebuild()
+  assert.equal(autoSwitched.carId, 'car-a')
+
+  // Expired cookie during listAvailableCars triggers one fresh login without breaking.
+  expireOnce = true
+  const refreshed = await mgr.listAvailableCars()
+  assert.equal(logins, 2)
+  assert.equal(refreshed.length, 2)
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

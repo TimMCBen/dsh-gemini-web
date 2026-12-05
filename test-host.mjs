@@ -499,6 +499,24 @@ await check('account mutations emit llm/models-updated for DSH catalog refresh',
   assert.equal(emitted.filter((e) => e.event === 'llm/models-updated' && e.payload === 'gemini-web').length, 3)
 })
 
+await check('listCars and selectCar validate inputs and block GET mutations', async () => {
+  const credentials = fakeCredentials()
+  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  const unconfiguredList = await callRoute(routes[0], 'POST', { op: 'listCars' })
+  assert.equal(unconfiguredList.body.ok, false)
+  assert.equal(unconfiguredList.body.error, 'not-configured')
+  await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test', userToken: 'alice', password: 'pw' })
+  const missingCar = await callRoute(routes[0], 'POST', { op: 'selectCar', carId: '   ' })
+  assert.equal(missingCar.body.ok, false)
+  assert.equal(missingCar.body.error, 'car-required')
+  const getSelect = fakeRequest('GET', undefined)
+  getSelect.url = '/__dsh-gemini-web/api?op=selectCar&carId=car-1'
+  const getResp = fakeResponse()
+  await routes[0].handler(getSelect, getResp)
+  assert.equal(getResp.status, 405)
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

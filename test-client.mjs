@@ -631,6 +631,38 @@ await check('a 401 without a JSON body is reported as refused, not unreachable',
   assert.ok(texts(tree).join(' ').includes('本机服务拒绝了这个请求'))
 })
 
+await check('available cars render with quota and manual switch updates active car', async () => {
+  const carList = [
+    { carId: 'pro-1469', fiveHourRemaining: 95, weeklyRemaining: 88, cooldownUntil: null },
+    { carId: 'pro-2002', fiveHourRemaining: 70, weeklyRemaining: 65, cooldownUntil: Date.now() + 60_000 },
+  ]
+  const mounted = mount((body) => {
+    if (body.op === 'listCars') return { body: { ...configured, cars: carList } }
+    if (body.op === 'selectCar') {
+      return { body: { ...configured, session: { ...configured.session, car: body.carId } } }
+    }
+    return { body: configured }
+  })
+  let tree = await mounted.mount()
+  // Let the auto-triggered listCars settle as well.
+  tree = await mounted.settle()
+  const shown = texts(tree).join(' ')
+  assert.ok(shown.includes('可用车道 (2)'))
+  assert.ok(shown.includes('pro-1469'))
+  assert.ok(shown.includes('pro-2002'))
+  assert.ok(shown.includes('5小时 95% · 7天 88%'))
+  assert.ok(shown.includes('当前'))
+  assert.ok(shown.includes('冷却中'))
+  const switchBtn = collectButtons(tree).find((element) => texts(element).join('') === '切换')
+  assert.ok(switchBtn !== undefined)
+  await switchBtn.props.onClick()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  tree = await mounted.settle()
+  const selectCall = mounted.calls.find((call) => call.op === 'selectCar')
+  assert.deepEqual(selectCall, { op: 'selectCar', carId: 'pro-2002' })
+  assert.ok(texts(tree).join(' ').includes('已切换到车道 pro-2002'))
+})
+
 console.log('locales')
 
 await check('both dictionaries carry the same keys', async () => {

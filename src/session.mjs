@@ -240,6 +240,133 @@ export class SessionManager {
   }
 
   /**
+   * Obtain reusable login cookies for the current account without disturbing an
+   * active session.
+   * @param {object} account - configured account.
+   * @param {AbortSignal} [signal] - cancellation signal.
+   * @returns {Promise<{ cookies: string[], fresh: boolean }>} cookie jar and whether a fresh login was performed.
+   */
+  async _authCookiesFor(account, signal) {
+    const hash = credHash(account.password)
+    const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
+    if (this.accountKey !== undefined && this.accountKey !== key) {
+      this.current = undefined
+      this.carId = undefined
+      this.authCookies = undefined
+      this.authAt = 0
+      this.discardStored = true
+      this.rejectedCars.clear()
+    }
+    this.accountKey = key
+    if (this.authCookies !== undefined && Date.now() - this.authAt < SESSION_TTL_MS) {
+      return { cookies: this.authCookies, fresh: false }
+    }
+    const stored = account.snapshot
+    if (!this.discardStored
+      && stored !== undefined
+      && stored.base === account.base
+      && stored.userToken === account.userToken
+      && stored.carType === account.carType
+      && stored.credHash === hash
+      && Date.now() - stored.at < SESSION_TTL_MS) {
+      this.authCookies = stored.cookies
+      this.authAt = stored.at
+      return { cookies: stored.cookies, fresh: false }
+    }
+    const cookies = await this.site.login(account.base, account, signal)
+    this.authCookies = cookies
+    this.authAt = Date.now()
+    return { cookies, fresh: true }
+  }
+
+  /**
+   * List currently usable cars for the configured account without disturbing
+   * the active session or auto-switch state.
+   * @param {AbortSignal} [signal] - optional cancellation signal.
+   * @returns {Promise<Array<{ carId: string, fiveHourRemaining: number | null, weeklyRemaining: number | null, cooldownUntil: number | null }>>}
+   */
+  async listAvailableCars(signal) {
+    const account = await this.options.readAccount()
+    if (account === undefined
+      || account.base.length === 0
+      || account.userToken.length === 0
+      || account.password.length === 0) {
+      throw new GeminiWebError('no site account is configured; enter the site address, user name and password in Settings → Gemini-Web', CODES.CONFIG)
+    }
+    let { cookies, fresh } = await this._authCookiesFor(account, signal)
+    let allCars
+    try {
+      allCars = await this.site.listCars(account.base, cookies, signal)
+    } catch (error) {
+      if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
+      this.authCookies = undefined
+      this.authAt = 0
+      cookies = await this.site.login(account.base, account, signal)
+      this.authCookies = cookies
+      this.authAt = Date.now()
+      allCars = await this.site.listCars(account.base, cookies, signal)
+    }
+    this.deadCars()
+    const now = Date.now()
+    const pct = (meter) => {
+      if (meter == null || meter.remaining_percent == null) return null
+      const n = Number(meter.remaining_percent)
+      return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : null
+    }
+    return usableCars(allCars).map((car) => {
+      const carId = String(car.carID)
+      const until = this.rejectedCars.get(carId)
+      return {
+        carId,
+        fiveHourRemaining: pct(car?.usage?.five_hour),
+        weeklyRemaining: pct(car?.usage?.weekly),
+        cooldownUntil: typeof until === 'number' && until > now ? until : null,
+      }
+    })
+  }
+
+  /**
+   * Manually switch the active session to a specific car.
+   *
+   * Does not lock out automatic car switching on later turn failures, and leaves
+   * any currently live session intact if entering the requested car fails.
+   * @param {string} carId - target car id.
+   * @param {AbortSignal} [signal] - optional cancellation signal.
+   * @returns {Promise<Snapshot>} the active session on the selected car.
+   */
+  async selectCar(carId, signal) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+    const target = typeof carId === 'string' ? carId.trim() : ''
+    if (target.length === 0) throw new GeminiWebError('carId is required', CODES.CONFIG)
+    if (this.live && this.current?.carId === target) return /** @type {Snapshot} */ (this.current)
+    const account = await this.options.readAccount()
+    if (account === undefined
+      || account.base.length === 0
+      || account.userToken.length === 0
+      || account.password.length === 0) {
+      throw new GeminiWebError('no site account is configured; enter the site address, user name and password in Settings → Gemini-Web', CODES.CONFIG)
+    }
+    const gen = this.generation
+    let { cookies, fresh } = await this._authCookiesFor(account, signal)
+    const enterTarget = async (jar) => {
+      const snapshot = await this.enter(account, jar, target, signal, gen)
+      if (gen === this.generation) this.rejectedCars.delete(target)
+      return snapshot
+    }
+    try {
+      return await enterTarget(cookies)
+    } catch (error) {
+      if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
+      this.authCookies = undefined
+      this.authAt = 0
+      cookies = await this.site.login(account.base, account, signal)
+      this.authCookies = cookies
+      this.authAt = Date.now()
+      return enterTarget(cookies)
+    }
+  }
+
+  /**
    * Cancel in-flight builds and clear held session state on plugin teardown.
    */
   dispose() {
