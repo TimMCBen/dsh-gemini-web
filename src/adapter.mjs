@@ -160,6 +160,32 @@ function mayBeEnvelope(text) {
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
 const THREADED_TOOLS_REMINDER = 'To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose (use forward slashes / in Markdown file links).'
 
+/** Matches goal-setting and task-tracking tools offered by the harness. */
+const PLANNING_TOOL_RE = /(?:^|_)(?:goals?|todos?|tasks?)(?:$|_)/i
+
+/** Matches Agent Teams shared task board tools offered when team collaboration is enabled. */
+const TEAM_TOOL_RE = /(?:^|_)team_task(?:$|_)/i
+
+/** Principle-level cue framing goal/task tools as live harness state rather than prose. */
+const PLANNING_TOOLS_GUIDANCE = 'Treat these tools as your live interface to the harness, not only for reading, editing, or running commands: the offered goal and task tools are how the session persists objectives, drives continuation, and reflects progress—use them naturally as the work warrants rather than only narrating goals or plans in prose.'
+
+/** Principle-level cue framing Agent Teams tools as the live collaboration layer. */
+const TEAM_TOOLS_GUIDANCE = 'With team collaboration tools available, treat the shared task board and agent-messaging tools as your live coordination layer—use them naturally to divide parallel work, track shared tasks, and message teammates rather than working solo by default or assuming teammates notice prose or board updates on their own.'
+
+/** Lightweight threaded cues keeping offered planning/team tools in active awareness. */
+const THREADED_PLANNING_REMINDER = `${THREADED_TOOLS_REMINDER} Keep offered goal and task tools in mind as objectives or progress evolve.`
+const THREADED_TEAM_REMINDER = `${THREADED_TOOLS_REMINDER} Keep offered goal, task, and team-collaboration tools in mind as objectives, progress, or teammate work evolve.`
+
+/** Whether the offered toolset includes goal-setting or task-tracking tools. */
+function hasPlanningTools(tools) {
+  return Array.isArray(tools) && tools.some((tool) => typeof tool?.name === 'string' && PLANNING_TOOL_RE.test(tool.name))
+}
+
+/** Whether the offered toolset includes Agent Teams collaboration tools. */
+function hasTeamTools(tools) {
+  return Array.isArray(tools) && tools.some((tool) => typeof tool?.name === 'string' && TEAM_TOOL_RE.test(tool.name))
+}
+
 /** One-shot corrective prompt when the model emits an unparseable or truncated tool_calls envelope. */
 const MALFORMED_ENVELOPE_RETRY_PROMPT = 'Your previous tool_calls JSON was malformed or truncated and could not be parsed. Reply again with ONLY a valid, complete {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n; if a command has complex nested quotes, simplify it or write a script file first.'
 
@@ -272,6 +298,8 @@ function toolsPreamble(tools) {
     '{"tool_calls":[{"name":"<tool name>","arguments":{...}}]}',
     'You may batch multiple independent calls in one tool_calls array. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n inside JSON string values.',
     'If no tool is needed, answer normally in prose. Never mix prose with the JSON envelope.',
+    ...hasPlanningTools(tools) ? [PLANNING_TOOLS_GUIDANCE] : [],
+    ...hasTeamTools(tools) ? [TEAM_TOOLS_GUIDANCE] : [],
     'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., C:/Users/name/.dir/file) so backslashes before punctuation like \\. are not stripped.',
   ].join('\n')
 }
@@ -488,7 +516,7 @@ function freshToolBlocks(results, toolNames = new Map()) {
  * @param {boolean} [hasTools] - whether tools are offered on this turn.
  * @returns {string} the prompt body.
  */
-function promptOf(messages, head, threaded, hasTools = false) {
+function promptOf(messages, head, threaded, hasTools = false, planningTools = false, teamTools = false) {
   const fresh = freshOf(messages)
   const rest = fresh.filter((message) => message.role !== 'system' && message.role !== 'tool' && !isDeveloperMessage(message))
   const results = fresh.filter((message) => message.role === 'tool')
@@ -499,7 +527,10 @@ function promptOf(messages, head, threaded, hasTools = false) {
   if (threaded) {
     const parts = [...toolBlocks, ...current === '' ? [] : [current]]
     const body = parts.join('\n\n')
-    return hasTools ? `${THREADED_TOOLS_REMINDER}\n\n${body}` : body
+    const reminder = teamTools
+      ? THREADED_TEAM_REMINDER
+      : (planningTools ? THREADED_PLANNING_REMINDER : THREADED_TOOLS_REMINDER)
+    return hasTools ? `${reminder}\n\n${body}` : body
   }
   const lines = replayLines(messages)
   const sections = []
@@ -1311,6 +1342,8 @@ export class GeminiWebAdapter {
     const internalToolNames = new Set(internalTools.map((tool) => tool.name))
     const offeredTools = internalTools.length > 0 ? [...callerTools, ...internalTools] : callerTools
     const hasTools = offeredTools.length > 0
+    const planningTools = hasPlanningTools(offeredTools)
+    const teamTools = hasTeamTools(offeredTools)
     const systemText = systemPromptOf(options)
     const head = [toolsPreamble(offeredTools), systemText].filter(Boolean).join('\n\n')
     const key = this.threadKey(options.messages, options.sessionId)
@@ -1540,7 +1573,7 @@ export class GeminiWebAdapter {
       if (threaded && pendingThreadedPrompt !== undefined) {
         raw = pendingThreadedPrompt
       } else {
-        raw = promptOf(options.messages, head, threaded, hasTools)
+        raw = promptOf(options.messages, head, threaded, hasTools, planningTools, teamTools)
         if (!threaded && internalExchanges.length > 0) {
           raw = `${raw}\n\n${formatInternalExchanges(internalExchanges, false)}`
         }
