@@ -17,7 +17,7 @@
 
 import { createHash } from 'node:crypto'
 import { CODES, GeminiWebError } from './failure.mjs'
-import { enterCar, listCars, login, pageTokens, usableCars } from './site.mjs'
+import { defaultSiteClient, usableCars } from './site.mjs'
 
 /**
  * How long a stored session is trusted, in milliseconds.
@@ -43,6 +43,43 @@ const CAR_TRIES = 2
 const DEAD_CAR_TTL_MS = 10 * 60 * 1000
 
 /**
+ * How long a quota-exhausted car stays out of the running, in milliseconds.
+ *
+ * Per-model quota stops (e.g. upstream 1173) are not reflected in the car
+ * list's generic usage meter, so a short TTL bounces straight back to the same
+ * exhausted instance.
+ */
+export const QUOTA_CAR_TTL_MS = 60 * 60 * 1000
+
+/**
+ * How long a transiently rate-limited or timed-out car stays out of the running.
+ *
+ * Short enough that a healthy car that briefly returned HTTP 429, upstream 1155,
+ * or a timeout is eligible again soon without poisoning the pool.
+ */
+export const TRANSIENT_CAR_TTL_MS = 2 * 60 * 1000
+
+/**
+ * Build a diagnostic message when the site itself reports zero usable cars.
+ * @param {any[]} cars - raw car list returned by the site.
+ * @returns {string} human-readable error message with filter counts.
+ */
+function noUsableCarMessage(cars) {
+  let ultra = 0
+  let stopped = 0
+  let clearing = 0
+  let outOfQuota = 0
+  for (const car of cars) {
+    if (!car?.carID) continue
+    if (car.isUltra === true) { ultra++; continue }
+    if (Number(car.status) !== 1) { stopped++; continue }
+    if (Number(car.clears_in_usage) > 0) { clearing++; continue }
+    outOfQuota++
+  }
+  return `the account has no usable car (total=${cars.length}, ultra=${ultra}, stopped=${stopped}, clearing=${clearing}, outOfQuota=${outOfQuota})`
+}
+
+/**
  * Short non-reversible digest of the account password for snapshot matching.
  * @param {string} password - raw password.
  * @returns {string} 16-char hex digest.
@@ -52,22 +89,24 @@ export function credHash(password) {
 }
 
 /**
- * Combine the manager's lifecycle signal with an optional caller signal.
- * @param {AbortSignal} internal - manager lifecycle signal.
- * @param {AbortSignal | undefined} external - optional caller deadline signal.
- * @returns {AbortSignal} combined signal.
+ * Wait on a shared promise while letting an individual caller cancel without
+ * aborting the underlying single-flight build for other waiters.
+ * @template T
+ * @param {Promise<T>} promise - the shared task.
+ * @param {AbortSignal | undefined} signal - caller cancellation signal.
+ * @returns {Promise<T>}
  */
-function combineSignals(internal, external) {
-  if (external === undefined) return internal
-  if (typeof AbortSignal.any === 'function') return AbortSignal.any([internal, external])
-  const controller = new AbortController()
-  const abort = () => controller.abort(internal.aborted ? internal.reason : external.reason)
-  if (internal.aborted || external.aborted) abort()
-  else {
-    internal.addEventListener('abort', abort, { once: true })
-    external.addEventListener('abort', abort, { once: true })
-  }
-  return controller.signal
+function raceSignal(promise, signal) {
+  if (signal === undefined) return promise
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
 }
 
 /**
@@ -102,6 +141,7 @@ export class SessionManager {
    */
   constructor(options) {
     this.options = options
+    this.site = options.site ?? defaultSiteClient
     /** @type {Snapshot | undefined} */
     this.current = undefined
     /** @type {Promise<Snapshot> | undefined} */
@@ -112,6 +152,10 @@ export class SessionManager {
     this.carId = undefined
     /** The account the held session was built for. */
     this.accountKey = undefined
+    /** Reusable account login cookies (kept across car switches until AUTH failure or TTL). */
+    this.authCookies = undefined
+    /** Timestamp when {@link authCookies} was minted or adopted. */
+    this.authAt = 0
     /** Set when a held session was rejected, so the rebuild logs in instead. */
     this.discardStored = false
     /** Whether this manager has previously established a session. */
@@ -142,6 +186,9 @@ export class SessionManager {
    * @returns {Promise<Snapshot>} a usable session.
    */
   async ensure(signal) {
+    // Join an in-flight rebuild (e.g. background warm()) so a new turn does not
+    // use a session that is about to be replaced mid-flight.
+    if (this.pending !== undefined && this.pendingGen === this.generation) return raceSignal(this.pending, signal)
     if (this.live) return /** @type {Snapshot} */ (this.current)
     return this.rebuild({ signal })
   }
@@ -151,17 +198,22 @@ export class SessionManager {
    * @param {string} reason - why, for the log.
    * @param {Snapshot} [expectedSession] - when supplied, only drop if this exact session is still active.
    */
-  invalidate(reason, expectedSession) {
-    if (expectedSession !== undefined && this.current !== expectedSession) return
+  invalidate(reason, expectedSession, { dropAuth = false } = {}) {
+    if (expectedSession !== undefined && this.current !== expectedSession) return false
     if (this.current !== undefined) this.options.log?.(`session dropped: ${reason}`)
     // The persisted copy is the same dead session, so it must not be adopted
     // again by the rebuild this invalidation is asking for.
     this.discardStored = true
     this.current = undefined
+    if (dropAuth) {
+      this.authCookies = undefined
+      this.authAt = 0
+    }
     // An in-flight build is left to finish: its commit is fenced by generation,
     // and clearing the single-flight slot here would start a second login beside
     // the one already running.
     this.generation++
+    return true
   }
 
   /**
@@ -174,10 +226,17 @@ export class SessionManager {
    * hand the same broken car back when it has the most room left.
    * @param {string | undefined} carId - the car to forget; ignored when it is not the remembered one.
    */
-  discardCar(carId) {
+  discardCar(carId, ttlMs = DEAD_CAR_TTL_MS) {
     if (carId === undefined) return
     if (this.carId === carId) this.carId = undefined
-    this.rejectedCars.set(carId, Date.now())
+    this.rejectedCars.set(carId, Date.now() + ttlMs)
+  }
+
+  /**
+   * Clear the local car cooldown map (e.g. on manual reconnect or account save).
+   */
+  clearRejectedCars() {
+    this.rejectedCars.clear()
   }
 
   /**
@@ -190,6 +249,8 @@ export class SessionManager {
     this.pending = undefined
     this.carId = undefined
     this.accountKey = undefined
+    this.authCookies = undefined
+    this.authAt = 0
     this.rejectedCars.clear()
   }
 
@@ -199,18 +260,20 @@ export class SessionManager {
    * @returns {Promise<Snapshot>} the new session.
    */
   rebuild({ force = false, signal } = {}) {
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
     // Join a build of the same generation only: after an invalidation the running
     // build is answering about a session that no longer exists.
-    if (this.pending !== undefined && this.pendingGen === this.generation) return this.pending
+    if (this.pending !== undefined && this.pendingGen === this.generation) return raceSignal(this.pending, signal)
     const gen = this.generation
-    const combined = combineSignals(this.controller.signal, signal)
-    const task = this.build(force, combined, gen).finally(() => {
+    // Bind the underlying build only to the manager lifecycle signal so one
+    // caller aborting or timing out does not kill concurrent waiters.
+    const task = this.build(force, this.controller.signal, gen).finally(() => {
       // Identity, not equality: a newer build may already own the slot.
       if (this.pending === task) this.pending = undefined
     })
     this.pending = task
     this.pendingGen = gen
-    return task
+    return raceSignal(task, signal)
   }
 
   /**
@@ -240,7 +303,10 @@ export class SessionManager {
     if (this.accountKey !== undefined && this.accountKey !== key) {
       this.current = undefined
       this.carId = undefined
+      this.authCookies = undefined
+      this.authAt = 0
       this.discardStored = true
+      this.rejectedCars.clear()
     }
     this.accountKey = key
 
@@ -256,16 +322,37 @@ export class SessionManager {
       if (gen === this.generation) {
         this.current = stored
         this.carId = stored.carId
+        this.authCookies = stored.cookies
+        this.authAt = stored.at
         this.hasEntered = true
       }
       this.options.log?.(`session adopted from the last run (car ${stored.carId})`)
       return stored
     }
 
-    // Nothing usable persisted (or forced refresh): one login, then a car.
-    /** Cars this build has already found unusable; each costs a round trip to learn. */
+    // Reuse the existing login cookie when switching cars so we avoid creating
+    // redundant device logins and paying an extra login round trip. Fall back
+    // to a fresh login automatically if the site reports AUTH.
     const rejected = new Set()
-    return this.enterWithFallback(account, await login(account.base, account, signal), rejected, signal, gen)
+    if (!force && this.authCookies !== undefined && Date.now() - this.authAt < SESSION_TTL_MS) {
+      try {
+        return await this.enterWithFallback(account, this.authCookies, rejected, signal, gen)
+      } catch (error) {
+        if (error?.code !== CODES.AUTH || signal?.aborted) throw error
+        this.authCookies = undefined
+        this.authAt = 0
+        rejected.clear()
+        this.options.log?.('held login cookie expired; logging in again')
+      }
+    }
+
+    // Nothing usable persisted (or forced refresh / expired login): one login, then a car.
+    const loginCookies = await this.site.login(account.base, account, signal)
+    if (gen === this.generation) {
+      this.authCookies = loginCookies
+      this.authAt = Date.now()
+    }
+    return this.enterWithFallback(account, loginCookies, rejected, signal, gen)
   }
 
   /**
@@ -288,7 +375,7 @@ export class SessionManager {
         return await this.enter(account, cookies, wanted, signal, gen)
       } catch (error) {
         if (shouldStop(error)) throw error
-        if (this.carId === wanted) this.carId = undefined
+        this.discardCar(wanted)
         dead.add(wanted)
         rejected.add(wanted)
         this.options.log?.(`car ${wanted} refused: ${error?.message ?? 'unknown'}`)
@@ -296,9 +383,24 @@ export class SessionManager {
     }
     // Ranking the pool costs a round trip, so it happens only when no
     // remembered car is left — not on every session build.
-    const candidates = usableCars(await listCars(account.base, cookies, signal)).filter((car) => !dead.has(car.carID))
+    const allCars = await this.site.listCars(account.base, cookies, signal)
+    const usable = usableCars(allCars)
+    if (usable.length === 0) {
+      throw new GeminiWebError(noUsableCarMessage(allCars), CODES.SERVER)
+    }
+    let candidates = usable.filter((car) => !dead.has(car.carID))
     if (candidates.length === 0) {
-      throw new GeminiWebError('the account has no usable car (all are stopped, out of quota, or Ultra-only)', CODES.SERVER)
+      // Every usable car is currently in the local cooldown map (e.g. after
+      // transient timeouts, rate limits, or per-model quota errors). Rather than
+      // falsely reporting that no usable car exists, retry usable cars not yet
+      // rejected in this build, earliest-expiring cooldown first.
+      candidates = usable
+        .filter((car) => !rejected.has(car.carID))
+        .sort((a, b) => (this.rejectedCars.get(a.carID) ?? 0) - (this.rejectedCars.get(b.carID) ?? 0))
+      if (candidates.length === 0) {
+        throw new GeminiWebError('every usable car was refused', CODES.SERVER)
+      }
+      this.options.log?.(`all ${usable.length} usable cars are in local cooldown; retrying earliest-expiring cars`)
     }
     let lastError
     for (const car of candidates.slice(0, MAX_CAR_ATTEMPTS)) {
@@ -307,6 +409,7 @@ export class SessionManager {
       } catch (error) {
         lastError = error
         if (shouldStop(error)) throw error
+        this.discardCar(car.carID)
         rejected.add(car.carID)
         this.options.log?.(`car ${car.carID} refused: ${error?.message ?? 'unknown'}`)
       }
@@ -323,9 +426,9 @@ export class SessionManager {
    * @returns {Set<string>} car ids to skip.
    */
   deadCars() {
-    const cutoff = Date.now() - DEAD_CAR_TTL_MS
-    for (const [carId, at] of this.rejectedCars) {
-      if (at < cutoff) this.rejectedCars.delete(carId)
+    const now = Date.now()
+    for (const [carId, until] of this.rejectedCars) {
+      if (until <= now) this.rejectedCars.delete(carId)
     }
     return new Set(this.rejectedCars.keys())
   }
@@ -340,8 +443,8 @@ export class SessionManager {
    * @returns {Promise<Snapshot>} the session.
    */
   async enter(account, cookies, carId, signal, gen = this.generation) {
-    const bound = await enterCar(account.base, cookies, carId, account.carType, signal, { tries: CAR_TRIES })
-    const { tokens, cookies: all } = await pageTokens(account.base, bound, signal, { tries: CAR_TRIES })
+    const bound = await this.site.enterCar(account.base, cookies, carId, account.carType, signal, { tries: CAR_TRIES })
+    const { tokens, cookies: all } = await this.site.pageTokens(account.base, bound, signal, { tries: CAR_TRIES })
     /** @type {Snapshot} */
     const snapshot = {
       base: account.base,
@@ -351,7 +454,7 @@ export class SessionManager {
       carId,
       cookies: all,
       tokens,
-      at: Date.now(),
+      at: this.authAt > 0 ? this.authAt : Date.now(),
     }
     if (gen !== this.generation) return snapshot
     const wasEntered = this.hasEntered

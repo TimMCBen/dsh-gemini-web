@@ -260,6 +260,30 @@ await check('an unconfigured machine reads as unconfigured, with no secret', asy
   // The password field never leaves the Host; only its presence does.
   assert.equal('password' in answer.body, false)
   assert.equal(answer.body.hasPassword, false)
+  assert.equal(answer.body.contextWindow, 400_000)
+  assert.equal(answer.body.maxTokens, 128_000)
+})
+
+await check('window limits can be configured, validated, and reflected in resolveModel', async () => {
+  const credentials = fakeCredentials()
+  const { ctx, routes, registered } = fakeContext({ credentials, webServer: {} })
+  apply(ctx, { contextWindow: 350_000, maxTokens: 64_000 })
+  const initial = await callRoute(routes[0], 'POST', { op: 'read' })
+  assert.equal(initial.body.contextWindow, 350_000)
+  assert.equal(initial.body.maxTokens, 64_000)
+  const badWindow = await callRoute(routes[0], 'POST', { op: 'saveLimits', contextWindow: 0, maxTokens: 64_000 })
+  assert.equal(badWindow.body.ok, false)
+  assert.equal(badWindow.body.error, 'context-window-invalid')
+  const exceeds = await callRoute(routes[0], 'POST', { op: 'saveLimits', contextWindow: 100_000, maxTokens: 200_000 })
+  assert.equal(exceeds.body.ok, false)
+  assert.equal(exceeds.body.error, 'max-tokens-exceeds-window')
+  const updated = await callRoute(routes[0], 'POST', { op: 'saveLimits', contextWindow: 400_000, maxTokens: 128_000 })
+  assert.equal(updated.body.ok, true)
+  assert.equal(updated.body.contextWindow, 400_000)
+  assert.equal(updated.body.maxTokens, 128_000)
+  const model = await registered[0].adapter.resolveModel('gemini-web', 'gemini-neon')
+  assert.equal(model.context.contextWindow, 400_000)
+  assert.equal(model.defaultMaxTokens, 128_000)
 })
 
 await check('saving stores the account and never returns the password', async () => {
@@ -461,6 +485,18 @@ await check('the read view carries no password field on a configured machine', a
   const serialized = JSON.stringify(answer.body)
   assert.equal(serialized.includes('s3cret'), false)
   assert.equal('password' in answer.body, false)
+})
+
+await check('account mutations emit llm/models-updated for DSH catalog refresh', async () => {
+  const emitted = []
+  const credentials = fakeCredentials()
+  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
+  ctx.emit = (event, payload) => emitted.push({ event, payload })
+  apply(ctx)
+  await callRoute(routes[0], 'POST', { op: 'save', base: 'https://example.test', userToken: 'alice', password: 'pw' })
+  await callRoute(routes[0], 'POST', { op: 'saveLimits', contextWindow: 300_000, maxTokens: 64_000 })
+  await callRoute(routes[0], 'POST', { op: 'forget' })
+  assert.equal(emitted.filter((e) => e.event === 'llm/models-updated' && e.payload === 'gemini-web').length, 3)
 })
 
 console.log(`\n${checks} checks passed`)

@@ -12,18 +12,16 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./icon": "./icon.svg",
-    "./locale/en": "./locale/en.json",
-    "./locale/zh": "./locale/zh.json"
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.js",
     "client.js",
     "icon.svg",
     "cordis.patch.yml",
-    "locale/en.json",
-    "locale/zh.json",
+    "locale/*.json",
     "src/",
-    "docs/DETAIL.md",
+    "docs/",
     "README.md"
   ],
   "engines": {

@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Gemini-Web",
-    "description": "Use a Gemini-Web site's Gemini models as a native provider, with no gateway and no local port."
+    "description": "Use a Gemini-Web site's Gemini models as a native provider, with no gateway and no local port.",
+    "detail": "docs/INTRO.en.md"
   }
 }

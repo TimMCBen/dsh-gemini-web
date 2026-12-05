@@ -16,8 +16,9 @@
  * @module dsh-gemini-web
  */
 
-import { GeminiWebAdapter } from './src/adapter.mjs'
+import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, GeminiWebAdapter } from './src/adapter.mjs'
 import { credHash, SessionManager } from './src/session.mjs'
+import { defaultSiteClient } from './src/site.mjs'
 
 export const name = 'dsh-gemini-web'
 // `attachments` is here because the image path reads through it: without it the
@@ -46,8 +47,8 @@ const BODY_TIMEOUT_MS = 10_000
 /**
  * Deadline for a login the Settings page waits on.
  *
- * Longer than the 65 s the page waits, so the page times out first and reports a
- * message instead of the Host dropping the connection under it.
+ * Shorter than the 65 s the page waits, so the Host returns a structured
+ * `login-failed` message before the browser times out the request.
  */
 const LOGIN_DEADLINE_MS = 55_000
 
@@ -168,16 +169,37 @@ function recordKeyFor(seam, id) {
   return typeof seam?.credentialKey === 'function' ? seam.credentialKey(SCOPE, id) : `${SCOPE}/${id}`
 }
 
+/** Parse a positive safe integer from a number or digit-only string. */
+function parsePositiveInt(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : undefined
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!/^\d+$/.test(trimmed)) return undefined
+    const parsed = Number(trimmed)
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+  }
+  return undefined
+}
+
 /**
  * Coerce a stored record into the account document, dropping anything unknown.
  *
  * Only the fields this build models survive, so a record written by an older
  * or newer build cannot leak a field into the page or into a write.
  * @param {unknown} record - the stored record, or undefined.
- * @returns {{ base: string, userToken: string, password: string, carType: string, language: string, snapshot?: object }} the document.
+ * @param {{ contextWindow: number, maxTokens: number }} [defaults] - default window limits.
+ * @returns {{ base: string, userToken: string, password: string, carType: string, language: string, contextWindow: number, maxTokens: number, snapshot?: object }} the document.
  */
-function readDocument(record) {
-  const empty = { base: DEFAULT_BASE, userToken: '', password: '', carType: DEFAULT_CAR_TYPE, language: 'zh-CN' }
+function readDocument(record, defaults = { contextWindow: DEFAULT_CONTEXT_WINDOW, maxTokens: DEFAULT_MAX_TOKENS }) {
+  const empty = {
+    base: DEFAULT_BASE,
+    userToken: '',
+    password: '',
+    carType: DEFAULT_CAR_TYPE,
+    language: 'zh-CN',
+    contextWindow: defaults.contextWindow,
+    maxTokens: defaults.maxTokens,
+  }
   if (record === null || typeof record !== 'object' || record.kind !== 'grant') return empty
   const payload = record.payload
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return empty
@@ -188,6 +210,8 @@ function readDocument(record) {
     password: typeof payload.password === 'string' ? payload.password : '',
     carType: text(payload.carType, DEFAULT_CAR_TYPE),
     language: text(payload.language, 'zh-CN'),
+    contextWindow: parsePositiveInt(payload.contextWindow) ?? defaults.contextWindow,
+    maxTokens: parsePositiveInt(payload.maxTokens) ?? defaults.maxTokens,
     ...isSnapshot(payload.snapshot) ? { snapshot: payload.snapshot } : {},
   }
 }
@@ -246,8 +270,22 @@ function publicState(document, session) {
     hasPassword: document.password.length > 0,
     configured: document.base.length > 0 && document.userToken.length > 0 && document.password.length > 0,
     carType: document.carType,
+    contextWindow: document.contextWindow,
+    maxTokens: document.maxTokens,
     session,
   }
+}
+
+/** Validate and apply window limits without touching account credentials or session. */
+function normalizeLimits(input, current) {
+  const hasWindow = input?.contextWindow !== undefined
+  const hasMax = input?.maxTokens !== undefined
+  const contextWindow = hasWindow ? parsePositiveInt(input.contextWindow) : current.contextWindow
+  if (contextWindow === undefined) return { error: 'context-window-invalid', field: 'contextWindow' }
+  const maxTokens = hasMax ? parsePositiveInt(input.maxTokens) : current.maxTokens
+  if (maxTokens === undefined) return { error: 'max-tokens-invalid', field: 'maxTokens' }
+  if (maxTokens > contextWindow) return { error: 'max-tokens-exceeds-window', field: 'maxTokens' }
+  return { document: { ...current, contextWindow, maxTokens } }
 }
 
 /**
@@ -278,6 +316,8 @@ function normalizeAccount(input, current) {
     return { error: 'base-invalid', field: 'base' }
   }
   const origin = url.origin
+  const limits = normalizeLimits(input, current)
+  if (limits.error !== undefined) return limits
   // A changed account or origin invalidates the held session: it belongs to the
   // previous login, and reusing it would answer as the wrong user.
   const sameAccount = origin === current.base && userToken === current.userToken && password === current.password
@@ -289,6 +329,8 @@ function normalizeAccount(input, current) {
       carType: current.carType,
       // Not user-facing: it only picks the site's own UI language for the RPC.
       language: current.language,
+      contextWindow: limits.document.contextWindow,
+      maxTokens: limits.document.maxTokens,
       ...sameAccount && current.snapshot !== undefined ? { snapshot: current.snapshot } : {},
     },
   }
@@ -298,7 +340,11 @@ function normalizeAccount(input, current) {
  * Register the route and the provider adapter.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
  */
-export function apply(ctx) {
+export function apply(ctx, config) {
+  const defaults = {
+    contextWindow: parsePositiveInt(config?.contextWindow) ?? DEFAULT_CONTEXT_WINDOW,
+    maxTokens: parsePositiveInt(config?.maxTokens) ?? DEFAULT_MAX_TOKENS,
+  }
   const log = (message) => ctx.logger?.warn?.(`[dsh-gemini-web] ${message}`)
   let warnedNoCredentials = false
   /** Cancels this plugin's in-flight network work when the fibre is disposed. */
@@ -308,28 +354,36 @@ export function apply(ctx) {
 
   /** Cached document: the session manager reads it on nearly every turn. */
   let cached
+  let cacheVersion = 0
   const readAccount = async () => {
     if (cached !== undefined) return cached
     const seam = credentialsOf(ctx)
     if (seam === undefined) return undefined
-    cached = readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
-    return cached
+    const version = cacheVersion
+    const document = readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)), defaults)
+    if (version === cacheVersion) cached = document
+    return document
   }
 
   /** Apply one mutation inside the seam's exclusive write path. */
   const updateAccount = async (mutate) => {
     const seam = credentialsOf(ctx)
     if (seam === undefined) throw Object.assign(new Error('no credential store'), { code: 'no-credentials' })
+    cacheVersion++
+    cached = undefined
     const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async (record) => {
-      const document = mutate(readDocument(record))
+      const document = mutate(readDocument(record, defaults))
       if (document === undefined) return undefined
       return { kind: 'grant', payload: document }
     })
-    cached = undefined
-    return next === undefined ? undefined : readDocument(next)
+    const resolved = next === undefined ? undefined : readDocument(next, defaults)
+    cacheVersion++
+    cached = resolved
+    return resolved
   }
 
   const sessions = new SessionManager({
+    site: defaultSiteClient,
     readAccount: async () => {
       const document = await readAccount()
       if (document === undefined) return undefined
@@ -396,9 +450,11 @@ export function apply(ctx) {
   // imply this plugin is set up the way the others are. The composer's model
   // selector reads the live route directly, so nothing else is affected.
   adapter = new GeminiWebAdapter({
+    site: defaultSiteClient,
     sessions,
     readAccount,
     readImage,
+    log,
   })
   ctx.effect(
     () => ctx.llm.registerAdapter([PROVIDER], /** @type {GeminiWebAdapter} */ (adapter)),
@@ -470,16 +526,30 @@ export function apply(ctx) {
         return outcome.error === undefined ? outcome.document : undefined
       })
       if (outcome?.error !== undefined) return { ok: false, error: outcome.error, field: outcome.field }
+      const doc = written ?? (await readAccount()) ?? readDocument(undefined, defaults)
+      ctx.emit?.('llm/models-updated', PROVIDER)
       // A saved account is proven by using it: the page learns immediately
       // whether the address or the password is wrong.
-      sessions.invalidate('account saved')
+      sessions.clearRejectedCars()
+      sessions.invalidate('account saved', undefined, { dropAuth: true })
       adapter?.clearThreads()
       try {
         await reconnect()
-        return { ok: true, ...publicState(written, sessions.status()) }
+        return { ok: true, ...publicState(doc, sessions.status()) }
       } catch (error) {
-        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(written, sessions.status()) }
+        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(doc, sessions.status()) }
       }
+    },
+    async saveLimits(input) {
+      let outcome
+      const written = await updateAccount((current) => {
+        outcome = normalizeLimits(input, current)
+        return outcome.error === undefined ? outcome.document : undefined
+      })
+      if (outcome?.error !== undefined) return { ok: false, error: outcome.error, field: outcome.field }
+      const doc = written ?? (await readAccount()) ?? readDocument(undefined, defaults)
+      ctx.emit?.('llm/models-updated', PROVIDER)
+      return { ok: true, ...publicState(doc, sessions.status()) }
     },
     async forget() {
       const written = await updateAccount((current) => ({
@@ -488,10 +558,15 @@ export function apply(ctx) {
         password: '',
         carType: current.carType,
         language: current.language,
+        contextWindow: current.contextWindow,
+        maxTokens: current.maxTokens,
       }))
-      sessions.invalidate('account cleared')
+      const doc = written ?? (await readAccount()) ?? readDocument(undefined, defaults)
+      sessions.clearRejectedCars()
+      sessions.invalidate('account cleared', undefined, { dropAuth: true })
       adapter?.clearThreads()
-      return { ok: true, ...publicState(written, sessions.status()) }
+      ctx.emit?.('llm/models-updated', PROVIDER)
+      return { ok: true, ...publicState(doc, sessions.status()) }
     },
     async test() {
       const current = await readAccount()
@@ -499,7 +574,8 @@ export function apply(ctx) {
       if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
         return { ok: false, error: 'not-configured' }
       }
-      sessions.invalidate('connection test')
+      sessions.clearRejectedCars()
+      sessions.invalidate('connection test', undefined, { dropAuth: true })
       adapter?.clearThreads()
       try {
         await reconnect()
@@ -511,7 +587,7 @@ export function apply(ctx) {
   }
 
   /** Operations that write the credential record. */
-  const MUTATING = new Set(['save', 'forget', 'test'])
+  const MUTATING = new Set(['save', 'saveLimits', 'forget', 'test'])
 
   const handle = async (request, response) => {
     if (!admitted(request, response)) return

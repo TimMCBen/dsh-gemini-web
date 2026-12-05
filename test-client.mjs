@@ -546,6 +546,34 @@ await check('clearing the account shows the cleared state', async () => {
   assert.ok(mounted.calls.some((call) => call.op === 'forget'))
 })
 
+await check('window limits render defaults, validate, and save via saveLimits', async () => {
+  const mounted = mount((body) => {
+    if (body.op === 'saveLimits') return { body: { ...configured, contextWindow: body.contextWindow, maxTokens: body.maxTokens } }
+    return { body: configured }
+  })
+  let tree = await mounted.mount()
+  assert.equal(inputOf(tree, 'gmw-context-window').props.value, '400000')
+  assert.equal(inputOf(tree, 'gmw-max-tokens').props.value, '128000')
+  const forms = elements(tree).filter((element) => element.type === 'form')
+  assert.equal(forms.length, 2)
+  inputOf(tree, 'gmw-max-tokens').props.onChange({ target: { value: '500000' } })
+  tree = await mounted.settle()
+  const callsBefore = mounted.calls.length
+  elements(tree).filter((element) => element.type === 'form')[1].props.onSubmit({ preventDefault() {} })
+  tree = await mounted.settle()
+  assert.equal(mounted.calls.length, callsBefore)
+  assert.ok(texts(tree).join(' ').includes('输出窗口不能大于总窗口'))
+  inputOf(tree, 'gmw-context-window').props.onChange({ target: { value: '500000' } })
+  inputOf(tree, 'gmw-max-tokens').props.onChange({ target: { value: '128000' } })
+  tree = await mounted.settle()
+  await elements(tree).filter((element) => element.type === 'form')[1].props.onSubmit({ preventDefault() {} })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  tree = await mounted.settle()
+  const saved = mounted.calls.find((call) => call.op === 'saveLimits')
+  assert.deepEqual(saved, { op: 'saveLimits', contextWindow: 500_000, maxTokens: 128_000 })
+  assert.ok(texts(tree).join(' ').includes('窗口设置已保存'))
+})
+
 await check('a second click while a login is in flight starts nothing', async () => {
   // Two clicks land in the same tick, before any re-render can disable the
   // button; each used to start a full login.
@@ -619,12 +647,16 @@ await check('both dictionaries carry the same keys', async () => {
 })
 
 await check('the locale bundle files parse and agree with the dictionaries', async () => {
+  const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.exports['./locale/*.json'], './locale/*.json')
   const zhFile = JSON.parse(readFileSync(new URL('./locale/zh.json', import.meta.url), 'utf8'))
   const enFile = JSON.parse(readFileSync(new URL('./locale/en.json', import.meta.url), 'utf8'))
   assert.equal(zhFile.meta.title, 'Gemini-Web')
   assert.equal(enFile.meta.title, 'Gemini-Web')
   assert.ok(zhFile.meta.description.length > 0)
   assert.ok(enFile.meta.description.length > 0)
+  assert.ok(readFileSync(new URL(`./${zhFile.meta.detail}`, import.meta.url), 'utf8').trim().length > 0)
+  assert.ok(readFileSync(new URL(`./${enFile.meta.detail}`, import.meta.url), 'utf8').trim().length > 0)
 })
 
 console.log(`\n${checks} checks passed`)

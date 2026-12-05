@@ -21,6 +21,9 @@ export const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 /** StreamGenerate path; the frontend service name is stable across deployments. */
 const RPC_PATH = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate'
 
+/** Generic batchexecute path (used to poll async video generation turns via `hNvQHb`). */
+const BATCHEXECUTE_PATH = '/_/BardChatUi/data/batchexecute'
+
 /** Model id → the `x-goog-ext-525001261-jspb` slot-14 mode code. */
 const MODES = { auto: 6, hydrogen: 1, neon: 3 }
 
@@ -30,11 +33,104 @@ const LEVELS = { low: 1, medium: 4, high: 2, max: 2 }
 /** The site's code for "this account cannot use Gemini right now" — transient. */
 const CODE_TRANSIENT = 1061
 
-/** The site's code for a real quota stop, which is not worth retrying. */
-const CODE_QUOTA = 1003
+/** The site's codes for a quota stop on this car (1003 account quota, 1173 model tier quota). */
+const QUOTA_CODES = new Set([1003, 1173])
+
+/** The site's code for an uncontinuable thread (start a new conversation). */
+export const CODE_THREAD_DEAD = 1097
+
+/** The site's code for too many requests on a car (rate limit). */
+const CODE_RATE_LIMIT = 1155
+
+/**
+ * The site's code for an internal fault on the car serving the turn (gRPC
+ * INTERNAL). It arrives with no message at all — `upstream 13: upstream error`.
+ *
+ * It is bound to the instance, not to the request, so it belongs with the other
+ * car-shaped faults: the turn moves to another car and retries. Classified as
+ * UNKNOWN it was not retryable and ended the turn on the first frame.
+ */
+const CODE_INTERNAL = 13
+
+/**
+ * The site's code for a request it will not take as shaped (gRPC
+ * INVALID_ARGUMENT). It arrives with no message at all, which is what an
+ * oversized prompt looks like here — `upstream 3: upstream error`.
+ *
+ * Classifying it as CONTEXT_WINDOW_EXCEEDED is what lets DSH compact and retry.
+ * A genuinely malformed request then costs one wasted compaction before the
+ * same error surfaces; leaving it UNKNOWN instead killed the turn outright and
+ * made the following model switch fail too.
+ */
+const CODE_BAD_REQUEST = 3
+
+/**
+ * The site's content filter, which refuses a whole request with HTTP 403 and a
+ * JSON `request_failed` body naming the word it objected to.
+ *
+ * It arrives as 403, so it used to be classified AUTH: the user was told the
+ * key was invalid, re-logged in, and it failed again, because nothing about the
+ * login was ever wrong. A replayed history keeps the offending word, so the
+ * refusal is permanent for that prompt — retrying or re-authenticating cannot
+ * help, and only the caller choosing different words can.
+ */
+const CONTENT_REFUSAL_RE = /敏感词|违禁内容|sensitive words?|prohibited content/i
+
+/** Whether a non-OK StreamGenerate body is the site's content filter answering. */
+function isContentRefusal(text) {
+  return typeof text === 'string' && CONTENT_REFUSAL_RE.test(text)
+}
+
+/** The words a refusal body names, so the prompt can show them differently. */
+export function refusedWordsOf(text) {
+  return [...String(text ?? '').matchAll(/【([^】]{1,40})】/gu)].map((match) => match[1])
+}
+
+/**
+ * Largest request body this client will send.
+ *
+ * The site takes 10MiB: a body 20000 bytes under it is answered, one 20000 over
+ * fails with `r.Request.ParseForm failed: http: POST too large`. That brackets
+ * the cap to a round 10MiB, so only a sliver of headroom is left — enough that a
+ * body is never uploaded just to bounce off the real limit and come back as a
+ * 500 that reads like a site fault.
+ *
+ * It applies to the encoded `f.req` body, not to the prompt: each UTF-8 byte of
+ * prompt becomes `%XX`, so a prompt grows up to ~3.4x on the way out.
+ */
+export const MAX_REQUEST_BYTES = 10 * 1024 * 1024 - 1024
+
+/** Heuristic for upstream errors indicating the prompt exceeded context/payload limits. */
+const CONTEXT_OVERFLOW_RE = /context.{0,24}(?:length|window|limit|exceed)|prompt.{0,20}too\s+long|payload\s+too\s+large|request\s+entity\s+too\s+large|exceeds?\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:token|length|size|context)|输入过长|上下文超限|超出.{0,12}(?:长度|限制|上限)/i
+
+/** Whether an upstream error message indicates context or payload overflow. */
+function isContextOverflowText(text) {
+  return typeof text === 'string' && text.length > 0 && CONTEXT_OVERFLOW_RE.test(text)
+}
 
 /** How long a body may stay silent before the turn is treated as lost. */
-const STALL_MS = 45_000
+const STALL_MS = 90_000
+
+/** Default polling interval while Gemini finishes rendering a video or audio track (HTTP 206). */
+const MEDIA_POLL_MS = 5_000
+
+/** Maximum time spent waiting for a generated video or audio track to settle. */
+const MEDIA_POLL_TIMEOUT_MS = 180_000
+
+/** Maximum time spent polling an async generation job (e.g. Veo video) via `hNvQHb`. */
+const ASYNC_POLL_TIMEOUT_MS = 240_000
+
+/** Upper bound on a single downloaded media file, in bytes (150 MiB). */
+const MEDIA_MAX_BYTES = 150 * 1024 * 1024
+
+/** Internal Google placeholder lines emitted alongside generated media. */
+const CARD_CONTENT_RE = /^\s*https?:\/\/googleusercontent\.com\/card_content\/[\w-]+/
+const ARTIFACTS_RE = /[ \t]*https?:\/\/googleusercontent\.com\/[\w-]+\/[\w-]+(?:\?[^\s]*)?[ \t]*\n*/g
+
+/** Precompiled token matchers for the app shell HTML. */
+const RE_TOKEN_AT = /"SNlM0e":"([^"]+)"/
+const RE_TOKEN_FSID = /"FdrFJe":"([^"]+)"/
+const RE_TOKEN_BL = /"cfb2h":"([^"]+)"/
 
 function abortErrorOf(signal, fallback) {
   return signal?.reason ?? fallback ?? new DOMException('The operation was aborted.', 'AbortError')
@@ -55,12 +151,13 @@ function sleep(ms, signal) {
   })
 }
 
-/** Normalize `(signal, options)` or `({ signal, tries })` call forms. */
-function callOptions(signalOrOptions, options) {
-  if (signalOrOptions && typeof signalOrOptions === 'object' && !('aborted' in signalOrOptions)) {
-    return { signal: signalOrOptions.signal, tries: signalOrOptions.tries }
+/** Build `request()` options from optional per-call overrides. */
+function requestOptions(options) {
+  if (!options) return {}
+  return {
+    ...options.tries === undefined ? {} : { tries: options.tries },
+    ...options.fetch ? { fetch: options.fetch } : {},
   }
-  return { signal: signalOrOptions, tries: options?.tries }
 }
 
 /**
@@ -89,6 +186,7 @@ export function isRetryable(error) {
 export async function request(url, init = {}, options = {}) {
   const tries = options.tries ?? 4
   const timeoutMs = options.timeoutMs ?? 20_000
+  const fetchImpl = options.fetch ?? fetch
   let last
   for (let attempt = 0; attempt < tries; attempt++) {
     if (init.signal?.aborted) throw abortErrorOf(init.signal)
@@ -97,7 +195,7 @@ export async function request(url, init = {}, options = {}) {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
-      const response = await fetch(url, {
+      const response = await fetchImpl(url, {
         ...init,
         signal: init.signal === undefined ? controller.signal : AbortSignal.any([init.signal, controller.signal]),
       })
@@ -156,7 +254,13 @@ async function jsonOf(response, what) {
     if (response.status === 429) {
       throw new GeminiWebError(`${what} HTTP 429: ${body.slice(0, 200)}`, CODES.RATE_LIMIT, { retryable: true })
     }
-    throw new GeminiWebError(`${what} HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.AUTH)
+    if (response.status === 408) {
+      throw new GeminiWebError(`${what} HTTP 408: ${body.slice(0, 200)}`, CODES.TIMEOUT, { retryable: true })
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new GeminiWebError(`${what} HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.AUTH)
+    }
+    throw new GeminiWebError(`${what} HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.SERVER)
   }
   try {
     return JSON.parse(body)
@@ -175,13 +279,12 @@ async function jsonOf(response, what) {
  * @returns {Promise<string[]>} the cookie jar.
  */
 export async function login(base, account, signal, options) {
-  const { signal: resolvedSignal, tries } = callOptions(signal, options)
   const response = await request(`${base}/frontend-api/login`, {
     method: 'POST',
-    signal: resolvedSignal,
+    signal,
     headers: { 'content-type': 'application/json', 'user-agent': UA },
     body: JSON.stringify({ userToken: account.userToken, password: account.password }),
-  }, tries === undefined ? undefined : { tries })
+  }, requestOptions(options))
   const body = await jsonOf(response, 'login')
   // The site answers 200 with a code for a wrong password, so a status check
   // alone would report success and then fail on the first RPC.
@@ -200,15 +303,30 @@ export async function login(base, account, signal, options) {
  * @returns {Promise<any[]>} the car entries as the site reports them.
  */
 export async function listCars(base, cookies, signal, options) {
-  const { signal: resolvedSignal, tries } = callOptions(signal, options)
-  const response = await request(`${base}/frontend-api/geminiCarpage`, {
-    method: 'POST',
-    signal: resolvedSignal,
-    headers: { 'content-type': 'application/json', 'user-agent': UA, cookie: cookieHeader(cookies) },
-    body: JSON.stringify({ page: 1, size: 200 }),
-  }, tries === undefined ? undefined : { tries })
-  const body = await jsonOf(response, 'car list')
-  return Array.isArray(body?.data?.list) ? body.data.list : []
+  const reqOpts = requestOptions(options)
+  const pageSize = 200
+  const maxPages = 10
+  const all = []
+  for (let page = 1; page <= maxPages; page++) {
+    const response = await request(`${base}/frontend-api/geminiCarpage`, {
+      method: 'POST',
+      signal,
+      headers: { 'content-type': 'application/json', 'user-agent': UA, cookie: cookieHeader(cookies) },
+      body: JSON.stringify({ page, size: pageSize }),
+    }, reqOpts)
+    const body = await jsonOf(response, 'car list')
+    const list = Array.isArray(body?.data?.list) ? body.data.list : []
+    if (list.length === 0 && body?.code !== undefined && body.code !== 1 && body.code !== 200) {
+      const detail = String(body?.msg ?? body?.message ?? '')
+      if (body.code === 401 || body.code === 403 || /login|auth|unauthoriz|token|session|登录|认证|凭证/i.test(detail)) {
+        throw new GeminiWebError(`car list unauthorized: ${detail || `code ${body.code}`}`, CODES.AUTH)
+      }
+    }
+    all.push(...list)
+    const total = Number(body?.data?.pagination?.total ?? body?.data?.total ?? 0)
+    if (list.length === 0 || !(total > all.length)) break
+  }
+  return all
 }
 
 /**
@@ -234,7 +352,8 @@ export function usableCars(cars) {
     .filter((car) => car?.carID
       && Number(car.status) === 1
       && !(Number(car.clears_in_usage) > 0)
-      && car.isUltra !== true)
+      && car.isUltra !== true
+      && remaining(car) > 0)
     .sort((a, b) => remaining(b) - remaining(a))
 }
 
@@ -249,17 +368,20 @@ export function usableCars(cars) {
  * @returns {Promise<string[]>} the jar, now carrying the car binding.
  */
 export async function enterCar(base, cookies, carId, carType, signal, options) {
-  const { signal: resolvedSignal, tries } = callOptions(signal, options)
   const response = await request(
     `${base}/auth/loginSession?carid=${encodeURIComponent(carId)}&carType=${encodeURIComponent(carType)}`,
-    { signal: resolvedSignal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
-    tries === undefined ? undefined : { tries },
+    { signal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
+    requestOptions(options),
   )
   const body = await jsonOf(response, `enter car ${carId}`)
   // Success answers {"code":1,"data":"/app"}; a refusal answers code 0 with a
   // reason, and that reason is the only thing that says which car to avoid.
   if (body?.code !== 1) {
-    throw new GeminiWebError(`car ${carId} unusable: ${body?.msg ?? 'no reason given'}`, CODES.SERVER)
+    const detail = String(body?.msg ?? body?.message ?? '')
+    if (body?.code === 401 || body?.code === 403 || /login|auth|unauthoriz|token|session|登录|认证|凭证/i.test(detail)) {
+      throw new GeminiWebError(`enter car ${carId} unauthorized: ${detail || `code ${body?.code}`}`, CODES.AUTH)
+    }
+    throw new GeminiWebError(`car ${carId} unusable: ${detail || 'no reason given'}`, CODES.SERVER)
   }
   return mergeCookies(cookies, cookiePairs(response))
 }
@@ -277,19 +399,58 @@ export async function enterCar(base, cookies, carId, carType, signal, options) {
  * @returns {Promise<{ tokens: { at: string, fsid: string, bl: string }, cookies: string[] }>} tokens and the jar.
  */
 export async function pageTokens(base, cookies, signal, options) {
-  const { signal: resolvedSignal, tries } = callOptions(signal, options)
   const response = await request(
     `${base}/app/`,
-    { signal: resolvedSignal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
-    tries === undefined ? undefined : { tries },
+    { signal, headers: { cookie: cookieHeader(cookies), 'user-agent': UA } },
+    requestOptions(options),
   )
   if (response.status === 429) {
     await response.body?.cancel?.().catch(() => {})
     throw new GeminiWebError('app shell rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
   }
-  const html = await response.text()
-  const pick = (name) => html.match(new RegExp(`"${name}":"([^"]+)"`))?.[1]
-  const tokens = { at: pick('SNlM0e'), fsid: pick('FdrFJe'), bl: pick('cfb2h') }
+  if (response.status === 408) {
+    await response.body?.cancel?.().catch(() => {})
+    throw new GeminiWebError('app shell timed out (HTTP 408)', CODES.TIMEOUT, { retryable: true })
+  }
+  if (response.status === 401 || response.status === 403) {
+    await response.body?.cancel?.().catch(() => {})
+    throw new GeminiWebError(`app shell unauthorized (HTTP ${response.status})`, CODES.AUTH)
+  }
+  if (!response.ok) {
+    await response.body?.cancel?.().catch(() => {})
+    throw new GeminiWebError(`app shell failed (HTTP ${response.status})`, CODES.SERVER)
+  }
+  const tokens = { at: undefined, fsid: undefined, bl: undefined }
+  const scanTokens = (text) => {
+    if (!tokens.at) tokens.at = text.match(RE_TOKEN_AT)?.[1]
+    if (!tokens.fsid) tokens.fsid = text.match(RE_TOKEN_FSID)?.[1]
+    if (!tokens.bl) tokens.bl = text.match(RE_TOKEN_BL)?.[1]
+    return Boolean(tokens.at && tokens.fsid && tokens.bl)
+  }
+  if (response.body !== null && typeof response.body?.getReader === 'function') {
+    // Stop reading the ~1 MB app shell as soon as all three tokens land.
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let windowBuf = ''
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        windowBuf += decoder.decode(value, { stream: true })
+        if (scanTokens(windowBuf)) {
+          await reader.cancel().catch(() => {})
+          break
+        }
+        // Keep a small tail so a token split across two chunks still matches.
+        if (windowBuf.length > 512) windowBuf = windowBuf.slice(-512)
+      }
+      if (!tokens.at || !tokens.fsid || !tokens.bl) scanTokens(windowBuf + decoder.decode())
+    } finally {
+      reader.releaseLock?.()
+    }
+  } else {
+    scanTokens(await response.text())
+  }
   if (!tokens.at || !tokens.fsid || !tokens.bl) {
     throw new GeminiWebError('app shell carries no page tokens; the session is not authenticated', CODES.AUTH)
   }
@@ -308,8 +469,9 @@ export async function pageTokens(base, cookies, signal, options) {
  * @param {AbortSignal} [signal] - cancellation.
  * @returns {Promise<unknown>} the `inner[0][3]` entry.
  */
-export async function uploadImage(base, cookies, image, signal) {
+export async function uploadImage(base, cookies, image, signal, fetchImpl) {
   const name = image.name ?? `image.${image.mediaType.split('/')[1] ?? 'png'}`
+  const reqOpts = fetchImpl ? { fetch: fetchImpl } : undefined
   const shared = {
     'user-agent': UA,
     cookie: cookieHeader(cookies),
@@ -329,14 +491,20 @@ export async function uploadImage(base, cookies, image, signal) {
       'x-goog-upload-header-content-length': String(image.data.length),
     },
     body: `File name: ${name}`,
-  })
+  }, reqOpts)
   const uploadUrl = start.headers.get('x-goog-upload-url')
   await start.body?.cancel?.().catch(() => {})
+  if (start.status === 429) {
+    throw new GeminiWebError('image upload rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
+  }
+  if (start.status === 408) {
+    throw new GeminiWebError('image upload timed out (HTTP 408)', CODES.TIMEOUT, { retryable: true })
+  }
   if (start.status === 401 || start.status === 403) {
     throw new GeminiWebError(`image upload unauthorized (HTTP ${start.status})`, CODES.AUTH)
   }
   if (uploadUrl === null) {
-    throw new GeminiWebError(`image upload refused (HTTP ${start.status})`, CODES.SERVER, { retryable: start.status >= 500 })
+    throw new GeminiWebError(`image upload refused (HTTP ${start.status})`, CODES.SERVER)
   }
   const done = await request(uploadUrl, {
     method: 'POST',
@@ -348,8 +516,14 @@ export async function uploadImage(base, cookies, image, signal) {
       'x-goog-upload-offset': '0',
     },
     body: image.data,
-  })
+  }, reqOpts)
   const blob = (await done.text()).trim()
+  if (done.status === 429) {
+    throw new GeminiWebError('image upload rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
+  }
+  if (done.status === 408) {
+    throw new GeminiWebError('image upload timed out (HTTP 408)', CODES.TIMEOUT, { retryable: true })
+  }
   if (done.status === 401 || done.status === 403) {
     throw new GeminiWebError(`image upload unauthorized (HTTP ${done.status})`, CODES.AUTH)
   }
@@ -490,6 +664,90 @@ function stepsOf(candidate) {
 }
 
 /**
+ * Extract user-facing answer text from a candidate, stripping internal
+ * googleusercontent artifact placeholders emitted alongside generated media.
+ * @param {unknown} candidate - the turn candidate.
+ * @returns {string} cleaned answer text.
+ */
+function answerOf(candidate) {
+  let raw = typeof candidate?.[1]?.[0] === 'string' ? candidate[1][0] : ''
+  if (CARD_CONTENT_RE.test(raw) && typeof candidate?.[22]?.[0] === 'string' && candidate[22][0].length > 0) {
+    raw = candidate[22][0]
+  }
+  if (!raw.includes('googleusercontent')) return raw
+  const cleaned = raw.replace(ARTIFACTS_RE, '').replace(/\n{3,}/g, '\n\n')
+  return cleaned.trim().length === 0 ? '' : cleaned
+}
+
+/**
+ * Extract generated images, videos, and music/audio resources from a Gemini candidate.
+ *
+ * Slot map (matching BardFrontendService StreamGenerate responses):
+ *   - Images (plain):        `candidate[12][7][0]` -> `entry[0][3][3]` (url), `entry[0][3][2]` (alt), `entry[1][0]` (id)
+ *   - Images (img-to-img):   `candidate[12][0]["8"][0]` -> same shape
+ *   - Videos (Veo):          `candidate[12][59]` / `candidate[12][0]["60"]` -> `[i][0][0][0][7]` = `[thumbnail, mp4Url, ...]`
+ *   - Music/Media (Lyria):   `candidate[12][86]` / `candidate[12][0]["87"]` -> `[0][1][7]` = `[mp3Thumb, mp3Url, ...]`, `[1][1][7]` = `[mp4Thumb, mp4Url, ...]`
+ * @param {unknown} candidate - the turn candidate.
+ * @param {{ cid?: string, rid?: string, rcid?: string }} [ids] - conversation identifiers.
+ * @returns {Array<{ kind: 'image' | 'video' | 'audio', url: string, alt: string, thumbnail?: string, imageId?: string, cid?: string, rid?: string, rcid?: string }>} extracted media items.
+ */
+export function extractMedia(candidate, ids = {}) {
+  const items = []
+  const seen = new Set()
+  const push = (item) => {
+    if (typeof item.url !== 'string' || item.url.trim().length === 0) return
+    const url = item.url.trim()
+    if (seen.has(url)) return
+    seen.add(url)
+    items.push({ ...item, url })
+  }
+
+  // 1. Generated images (text-to-image + image-to-image).
+  const plainImages = Array.isArray(candidate?.[12]?.[7]?.[0]) ? candidate[12][7][0] : []
+  const editImages = Array.isArray(candidate?.[12]?.[0]?.['8']?.[0]) ? candidate[12][0]['8'][0] : []
+  for (const entry of [...plainImages, ...editImages]) {
+    const url = entry?.[0]?.[3]?.[3]
+    if (typeof url !== 'string' || url.trim().length === 0) continue
+    const alt = typeof entry?.[0]?.[3]?.[2] === 'string' ? entry[0][3][2].trim() : ''
+    const imageId = typeof entry?.[1]?.[0] === 'string' ? entry[1][0] : undefined
+    push({ kind: 'image', url, alt, ...imageId ? { imageId } : {}, ...ids })
+  }
+
+  // 2. Generated videos (Veo — legacy slot 59 and protobuf extension map slot "60").
+  const videoGroups = [
+    ...(Array.isArray(candidate?.[12]?.[59]) ? candidate[12][59] : []),
+    ...(Array.isArray(candidate?.[12]?.[0]?.['60']) ? candidate[12][0]['60'] : []),
+  ]
+  for (const group of videoGroups) {
+    const info = group?.[0]?.[0]
+    const urls = info?.[0]?.[7]
+    if (!Array.isArray(urls)) continue
+    const url = urls.length >= 2 ? urls[1] : urls[0]
+    const thumbnail = urls.length >= 2 && typeof urls[0] === 'string' ? urls[0] : ''
+    if (typeof url === 'string' && url.trim().length > 0) {
+      push({ kind: 'video', url, alt: '', ...thumbnail ? { thumbnail } : {}, ...ids })
+    }
+  }
+
+  // 3. Generated music / audio and companion music video (Lyria — legacy slot 86 and extension map slot "87").
+  const mediaLists = [candidate?.[12]?.[86], candidate?.[12]?.[0]?.['87']].filter(Array.isArray)
+  for (const mediaData of mediaLists) {
+    const mp3List = mediaData?.[0]?.[1]?.[7]
+    if (Array.isArray(mp3List) && mp3List.length >= 2 && typeof mp3List[1] === 'string' && mp3List[1].trim().length > 0) {
+      const thumbnail = typeof mp3List[0] === 'string' ? mp3List[0] : ''
+      push({ kind: 'audio', url: mp3List[1], alt: '', ...thumbnail ? { thumbnail } : {}, ...ids })
+    }
+    const mp4List = mediaData?.[1]?.[1]?.[7]
+    if (Array.isArray(mp4List) && mp4List.length >= 2 && typeof mp4List[1] === 'string' && mp4List[1].trim().length > 0) {
+      const thumbnail = typeof mp4List[0] === 'string' ? mp4List[0] : ''
+      push({ kind: 'video', url: mp4List[1], alt: 'music-video', ...thumbnail ? { thumbnail } : {}, ...ids })
+    }
+  }
+
+  return items
+}
+
+/**
  * Call StreamGenerate and decode the turn as it arrives.
  *
  * The site genuinely streams: thinking titles land seconds before any answer
@@ -500,12 +758,93 @@ function stepsOf(candidate) {
  * @param {{ inner: unknown[], mode: number, level: number, language: string }} payload - the request.
  * @param {(update: { steps: string[], text: string }) => void} [onGrow] - called on every growth.
  * @param {AbortSignal} [signal] - cancellation.
- * @returns {Promise<{ text: string, steps: string[], conv?: string, resp?: string }>} the settled turn.
+ * @returns {Promise<{ text: string, steps: string[], conv?: string, resp?: string, rcid?: string, media: ReturnType<typeof extractMedia> }>} the settled turn.
  */
-export async function streamTurn(session, payload, onGrow, signal) {
+/**
+ * Poll `batchexecute` (`hNvQHb`) until an asynchronous generation turn (e.g. Veo
+ * video) settles with answer text or generated media.
+ */
+async function pollPendingTurn(session, { conv, resp, language }, signal, options = {}) {
+  const { base, cookies, tokens } = session
+  const pollIntervalMs = options.pollIntervalMs ?? MEDIA_POLL_MS
+  const pollTimeoutMs = options.pollTimeoutMs ?? ASYNC_POLL_TIMEOUT_MS
+  const fetchImpl = options.fetch
+  const startedAt = Date.now()
+  for (;;) {
+    await sleep(pollIntervalMs, signal)
+    signal?.throwIfAborted()
+    const url = `${base}${BATCHEXECUTE_PATH}?rpcids=hNvQHb&bl=${encodeURIComponent(tokens.bl)}&f.sid=${encodeURIComponent(tokens.fsid)}`
+      + `&hl=${encodeURIComponent(language || 'en')}&_reqid=${Math.floor(100000 + Math.random() * 900000)}&rt=c`
+    let response
+    try {
+      response = await request(url, {
+        method: 'POST',
+        signal,
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded;charset=utf-8',
+          'user-agent': UA,
+          cookie: cookieHeader(cookies),
+          origin: base,
+          referer: `${base}/app/`,
+          'x-same-domain': '1',
+        },
+        body: new URLSearchParams({
+          at: tokens.at,
+          'f.req': JSON.stringify([[['hNvQHb', JSON.stringify([conv, 10, null, 1, [1], [4], null, 1]), null, 'generic']]]),
+        }).toString(),
+      }, { tries: 2, timeoutMs: 25_000, ...fetchImpl ? { fetch: fetchImpl } : {} })
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (!isRetryable(error)) throw error
+      if (Date.now() - startedAt >= pollTimeoutMs) return undefined
+      continue
+    }
+    if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel?.().catch(() => {})
+      throw new GeminiWebError(`hNvQHb unauthorized (HTTP ${response.status})`, CODES.AUTH)
+    }
+    if (response.ok) {
+      const raw = await response.text()
+      let parsed
+      const scan = createFrameScanner((frame) => {
+        for (const row of frame) {
+          if (Array.isArray(row) && row[0] === 'wrb.fr' && row[1] === 'hNvQHb' && typeof row[2] === 'string') {
+            try { parsed = JSON.parse(row[2]) } catch { /* ignore malformed row */ }
+          }
+        }
+      })
+      scan(raw)
+      const turns = Array.isArray(parsed?.[0]) ? parsed[0] : []
+      const turn = (resp ? turns.find((t) => t?.[0]?.[1] === resp) : undefined) ?? turns[0]
+      const candidate = turn?.[3]?.[0]?.[0]
+      if (Array.isArray(candidate)) {
+        const rcid = typeof candidate[0] === 'string' && candidate[0].length > 0 ? candidate[0] : undefined
+        const text = answerOf(candidate)
+        const media = extractMedia(candidate, { cid: conv, rid: resp, rcid })
+        if (media.length > 0 || text.length > 0) return { text, media, rcid }
+      }
+    } else {
+      await response.body?.cancel?.().catch(() => {})
+    }
+    if (Date.now() - startedAt >= pollTimeoutMs) return undefined
+  }
+}
+
+export async function streamTurn(session, payload, onGrow, signal, fetchImpl, options = {}) {
   const { base, cookies, tokens } = session
   const url = `${base}${RPC_PATH}?bl=${encodeURIComponent(tokens.bl)}&f.sid=${encodeURIComponent(tokens.fsid)}`
     + `&hl=${encodeURIComponent(payload.language)}&_reqid=${Math.floor(100000 + Math.random() * 900000)}&rt=c`
+  const body = new URLSearchParams({ at: tokens.at, 'f.req': JSON.stringify([null, JSON.stringify(payload.inner)]) }).toString()
+  // Refused by the site with `POST too large`, which is a real, recoverable
+  // size limit — sized here rather than trusted to the server's 500.
+  if (body.length > MAX_REQUEST_BYTES) {
+    throw new GeminiWebError(
+      `request body (${body.length} bytes) exceeds the site's ${MAX_REQUEST_BYTES}-byte upload limit`,
+      CODES.CONTEXT_WINDOW_EXCEEDED,
+    )
+  }
+  // Large-context replays (200K+ tokens) take longer to upload and prefill before headers arrive.
+  const headerTimeoutMs = options?.headerTimeoutMs ?? Math.min(120_000, 45_000 + Math.floor(body.length / 20_000) * 1_000)
   const response = await request(url, {
     method: 'POST',
     signal,
@@ -520,17 +859,37 @@ export async function streamTurn(session, payload, onGrow, signal) {
       'x-goog-ext-73010989-jspb': '[0]',
       'x-goog-ext-73010990-jspb': '[0,0,0]',
     },
-    body: new URLSearchParams({ at: tokens.at, 'f.req': JSON.stringify([null, JSON.stringify(payload.inner)]) }).toString(),
-  }, { tries: 1, timeoutMs: 25_000 })
+    body,
+  }, { tries: 1, timeoutMs: headerTimeoutMs, ...fetchImpl ? { fetch: fetchImpl } : {} })
   if (!response.ok) {
     const body = await response.text().catch(() => '')
+    // Checked before the 401/403 branch: the content filter answers 403, and
+    // reporting it as AUTH sent the user to re-login for a prompt problem.
+    if (isContentRefusal(body)) {
+      throw new GeminiWebError(
+        `the site's content filter refused this request: ${body.slice(0, 200)}`,
+        CODES.CONTENT_REFUSED,
+        { refusedWords: refusedWordsOf(body) },
+      )
+    }
     if (response.status === 401 || response.status === 403) {
       throw new GeminiWebError(`StreamGenerate unauthorized (HTTP ${response.status})`, CODES.AUTH)
+    }
+    if (response.status === 413 || (response.status === 400 && isContextOverflowText(body))) {
+      throw new GeminiWebError(`StreamGenerate payload/context exceeded (HTTP ${response.status}): ${body.slice(0, 200)}`, CODES.CONTEXT_WINDOW_EXCEEDED)
     }
     if (response.status === 429) {
       throw new GeminiWebError('StreamGenerate rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
     }
-    throw new GeminiWebError(`StreamGenerate HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.UNKNOWN)
+    if (response.status === 408) {
+      throw new GeminiWebError('StreamGenerate timed out (HTTP 408)', CODES.TIMEOUT, { retryable: true })
+    }
+    throw new GeminiWebError(`StreamGenerate HTTP ${response.status}: ${body.slice(0, 200)}`, CODES.SERVER)
+  }
+  const rawType = String(response.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase()
+  if (rawType === 'text/html' || rawType === 'application/xhtml+xml') {
+    await response.body?.cancel?.().catch(() => {})
+    throw new GeminiWebError('StreamGenerate returned HTML instead of RPC stream (session may have expired)', CODES.AUTH)
   }
   if (response.body === null) throw new GeminiWebError('StreamGenerate returned no body', CODES.TRANSPORT, { retryable: true })
 
@@ -538,13 +897,36 @@ export async function streamTurn(session, payload, onGrow, signal) {
   let steps = []
   let conv
   let resp
+  let rcid
   let upstream
+  let pendingNotice
+  let rawHead = ''
+  const mediaByUrl = new Map()
   const handle = (frame) => {
     for (const row of frame) {
-      if (!Array.isArray(row) || row[0] !== 'wrb.fr') continue
+      if (!Array.isArray(row)) continue
+      if (row[0] === 'er') {
+        const code = typeof row[5] === 'number' ? row[5] : undefined
+        if (code !== undefined) {
+          upstream = {
+            code,
+            message: typeof row[6] === 'string' ? row[6].slice(0, 160) : `batchexecute error ${code}`,
+            er: true,
+          }
+        }
+        continue
+      }
+      if (row[0] !== 'wrb.fr') continue
       if (typeof row[2] !== 'string') {
         const match = JSON.stringify(row).match(/BardErrorInfo[^[]*\[(\d+)[^"]*"([^"]+)"/)
-        if (match) upstream = { code: Number(match[1]), message: match[2] }
+        if (match) {
+          upstream = { code: Number(match[1]), message: match[2] }
+        } else if (Array.isArray(row[5]) && typeof row[5][0] === 'number') {
+          const msg = typeof row[6] === 'string'
+            ? row[6]
+            : (typeof row[5][1] === 'string' ? row[5][1] : 'upstream error')
+          upstream = { code: row[5][0], message: msg.slice(0, 160) }
+        }
         continue
       }
       let data
@@ -557,16 +939,30 @@ export async function streamTurn(session, payload, onGrow, signal) {
         conv = data[1][0] || conv
         resp = data[1][1] || resp
       }
+      const asyncInfo = data?.[2]?.['7']
+      if (Array.isArray(asyncInfo) && typeof asyncInfo[0] === 'string' && asyncInfo[0].trim().length > 0) {
+        pendingNotice = asyncInfo[0].trim()
+        if (!steps.includes(pendingNotice)) {
+          steps = [...steps, pendingNotice]
+          onGrow?.({ steps, text, media: [] })
+        }
+      }
       const candidate = data?.[4]?.[0]
       if (!Array.isArray(candidate)) continue
+      if (typeof candidate[0] === 'string' && candidate[0].length > 0) rcid = candidate[0]
+      const newMedia = []
+      for (const item of extractMedia(candidate, { cid: conv, rid: resp, rcid })) {
+        if (!mediaByUrl.has(item.url)) newMedia.push(item)
+        mediaByUrl.set(item.url, item)
+      }
       const titles = stepsOf(candidate)
-      const answer = typeof candidate?.[1]?.[0] === 'string' ? candidate[1][0] : ''
+      const answer = answerOf(candidate)
       const nextSteps = titles.length > steps.length ? titles : steps
       const nextText = answer.length > text.length ? answer : text
-      if (nextSteps === steps && nextText === text) continue
+      if (nextSteps === steps && nextText === text && newMedia.length === 0) continue
       steps = nextSteps
       text = nextText
-      onGrow?.({ steps, text })
+      onGrow?.({ steps, text, media: newMedia })
     }
   }
 
@@ -590,32 +986,363 @@ export async function streamTurn(session, payload, onGrow, signal) {
         clearTimeout(timer)
       }
       if (outcome.done) break
-      scan(decoder.decode(outcome.value, { stream: true }))
+      const decoded = decoder.decode(outcome.value, { stream: true })
+      if (rawHead.length < 512) rawHead += decoded.slice(0, 512 - rawHead.length)
+      scan(decoded)
     }
-    if (!idle && !signal?.aborted) scan(decoder.decode())
+    if (!idle && !signal?.aborted) {
+      const tail = decoder.decode()
+      if (rawHead.length < 512) rawHead += tail.slice(0, 512 - rawHead.length)
+      scan(tail)
+    }
   } catch (error) {
     if (signal?.aborted) throw abortErrorOf(signal, error)
+    if (idle) throw new GeminiWebError(`upstream stream stalled for ${STALL_MS}ms`, CODES.TIMEOUT, { retryable: true })
     // A cancelled reader surfaces whatever the socket did; the turn is unusable
-    // either way, so a stall and a reset leave as the same retryable failure.
+    // either way, so a reset leaves as a retryable transport failure.
     throw new GeminiWebError(`stream broke: ${error?.message ?? 'unknown'}`, CODES.TRANSPORT, { cause: error, retryable: true })
   } finally {
     signal?.removeEventListener('abort', onAbort)
   }
   if (signal?.aborted) throw abortErrorOf(signal)
   if (idle) throw new GeminiWebError(`upstream stream stalled for ${STALL_MS}ms`, CODES.TIMEOUT, { retryable: true })
-  if (upstream !== undefined) {
+  if (upstream !== undefined && text.length === 0 && mediaByUrl.size === 0) {
     // 1061 reads as account-level but is transient: the same car serves turns
     // again after a rebuild. 1003 is a real quota stop, and retrying it only
     // burns the account's time.
-    if (upstream.code === CODE_QUOTA) {
-      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.QUOTA)
+    if (isContextOverflowText(upstream.message)) {
+      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.CONTEXT_WINDOW_EXCEEDED, { upstreamCode: upstream.code })
     }
-    if (upstream.code === CODE_TRANSIENT) {
-      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.SERVER, { retryable: true })
+    // Ahead of the 401/403 branch for the same reason as the HTTP one: a
+    // content refusal must not be reported as a credential problem.
+    if (isContentRefusal(upstream.message)) {
+      throw new GeminiWebError(`the site's content filter refused this request: ${upstream.message}`, CODES.CONTENT_REFUSED, { upstreamCode: upstream.code, refusedWords: refusedWordsOf(upstream.message) })
     }
-    throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.UNKNOWN)
+    if (upstream.code === 401 || upstream.code === 403 || (upstream.er && upstream.code === 400)) {
+      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.AUTH, { upstreamCode: upstream.code })
+    }
+    if (QUOTA_CODES.has(upstream.code)) {
+      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.QUOTA, { upstreamCode: upstream.code })
+    }
+    if (upstream.code === CODE_RATE_LIMIT || upstream.code === 429) {
+      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.RATE_LIMIT, { retryable: true, upstreamCode: upstream.code })
+    }
+    if (upstream.code === CODE_TRANSIENT || upstream.code === CODE_THREAD_DEAD || upstream.code === CODE_INTERNAL || (upstream.code >= 500 && upstream.code < 600)) {
+      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.SERVER, { retryable: true, upstreamCode: upstream.code })
+    }
+    // The one request the site refuses this way is the one whose history it
+    // finds too large; classifying it as such lets DSH compact and retry, where
+    // UNKNOWN ends the turn and blocks the next model switch.
+    if (upstream.code === CODE_BAD_REQUEST) {
+      throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.CONTEXT_WINDOW_EXCEEDED, { upstreamCode: upstream.code })
+    }
+    throw new GeminiWebError(`upstream ${upstream.code}: ${upstream.message}`, CODES.UNKNOWN, { upstreamCode: upstream.code })
   }
-  return { text, steps, conv, resp }
+  if (text.length === 0 && mediaByUrl.size === 0 && pendingNotice !== undefined && conv !== undefined) {
+    const settled = await pollPendingTurn(session, { conv, resp, language: payload.language }, signal, {
+      fetch: fetchImpl,
+      pollIntervalMs: options?.pollIntervalMs,
+      pollTimeoutMs: options?.pollTimeoutMs,
+    })
+    if (settled !== undefined) {
+      rcid = settled.rcid || rcid
+      text = settled.text
+      const newMedia = []
+      for (const item of settled.media) {
+        if (!mediaByUrl.has(item.url)) newMedia.push(item)
+        mediaByUrl.set(item.url, item)
+      }
+      if (text.length > 0 || newMedia.length > 0) {
+        onGrow?.({ steps, text, media: newMedia })
+      }
+    } else {
+      // Timed out waiting for background generation; surface Gemini's status
+      // message instead of failing as empty and re-triggering another job.
+      text = pendingNotice
+    }
+  }
+  if (text.length === 0 && steps.length === 0 && mediaByUrl.size === 0) {
+    const trimmedHead = rawHead.trimStart()
+    if (trimmedHead.startsWith('<')) {
+      throw new GeminiWebError('StreamGenerate returned HTML instead of RPC stream (session may have expired)', CODES.AUTH)
+    }
+    if (trimmedHead.startsWith('{')) {
+      let parsed
+      try { parsed = JSON.parse(trimmedHead) } catch { /* truncated JSON */ }
+      const detail = typeof parsed?.msg === 'string'
+        ? parsed.msg
+        : typeof parsed?.message === 'string'
+          ? parsed.message
+          : trimmedHead.slice(0, 160)
+      if (parsed?.code === 413 || isContextOverflowText(detail)) {
+        throw new GeminiWebError(`StreamGenerate context/payload exceeded: ${detail}`, CODES.CONTEXT_WINDOW_EXCEEDED)
+      }
+      if (isContentRefusal(detail)) {
+        throw new GeminiWebError(`the site's content filter refused this request: ${detail}`, CODES.CONTENT_REFUSED, { refusedWords: refusedWordsOf(detail) })
+      }
+      if (parsed?.code === 429) {
+        throw new GeminiWebError(`StreamGenerate rate limited: ${detail}`, CODES.RATE_LIMIT, { retryable: true })
+      }
+      const isAuth = parsed?.code === 401 || parsed?.code === 403 || /login|auth|unauthoriz|token|session|登录|认证|凭证/i.test(detail)
+      throw new GeminiWebError(
+        `StreamGenerate returned JSON error: ${detail}`,
+        isAuth ? CODES.AUTH : CODES.SERVER,
+        { retryable: !isAuth },
+      )
+    }
+  }
+  return { text, steps, conv, resp, rcid, media: [...mediaByUrl.values()] }
+}
+
+/** MIME type → canonical file extension for generated media. */
+const MIME_EXTENSIONS = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/avif': '.avif',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/mp4': '.m4a',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/ogg': '.ogg',
+  'audio/flac': '.flac',
+  'audio/webm': '.webm',
+}
+
+/** Default MIME type and extension per media kind when response headers omit them. */
+const KIND_DEFAULTS = {
+  image: { mediaType: 'image/png', ext: '.png' },
+  video: { mediaType: 'video/mp4', ext: '.mp4' },
+  audio: { mediaType: 'audio/mpeg', ext: '.mp3' },
+}
+
+/** Check whether `data` starts with ASCII `text` at `offset`. */
+function hasAscii(data, offset, text) {
+  if (data.byteLength < offset + text.length) return false
+  for (let i = 0; i < text.length; i++) {
+    if (data[offset + i] !== text.charCodeAt(i)) return false
+  }
+  return true
+}
+
+/**
+ * Sniff the actual media MIME type from magic bytes so a misleading upstream
+ * Content-Type header (e.g. `image/jpeg` on PNG bytes) does not produce a
+ * mismatched file extension.
+ * @param {Uint8Array} data - downloaded bytes.
+ * @param {'image' | 'video' | 'audio'} kind - expected media kind.
+ * @returns {string | undefined} detected MIME type, or undefined if unrecognized.
+ */
+export function sniffMediaType(data, kind = 'image') {
+  if (!(data instanceof Uint8Array) || data.byteLength < 3) return undefined
+  if (data.byteLength >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a) {
+    return 'image/png'
+  }
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  if (hasAscii(data, 0, 'GIF87a') || hasAscii(data, 0, 'GIF89a')) return 'image/gif'
+  if (hasAscii(data, 0, 'RIFF') && hasAscii(data, 8, 'WEBP')) return 'image/webp'
+  if (hasAscii(data, 0, 'RIFF') && hasAscii(data, 8, 'WAVE')) return 'audio/wav'
+  if (hasAscii(data, 0, 'OggS')) return 'audio/ogg'
+  if (hasAscii(data, 0, 'fLaC')) return 'audio/flac'
+  if (hasAscii(data, 0, 'ID3') || (data[0] === 0xff && (data[1] === 0xfb || data[1] === 0xf3 || data[1] === 0xf2))) {
+    return 'audio/mpeg'
+  }
+  if (data.byteLength >= 4 && data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3) {
+    return kind === 'audio' ? 'audio/webm' : 'video/webm'
+  }
+  if (hasAscii(data, 4, 'ftyp') && data.byteLength >= 12) {
+    if (hasAscii(data, 8, 'avif') || hasAscii(data, 8, 'avis')) return 'image/avif'
+    if (hasAscii(data, 8, 'M4A ')) return 'audio/mp4'
+    if (hasAscii(data, 8, 'qt  ')) return 'video/quicktime'
+    return kind === 'audio' ? 'audio/mp4' : 'video/mp4'
+  }
+  return undefined
+}
+
+/**
+ * Resolve a candidate media URL against the configured site origin.
+ * @param {string} rawUrl - absolute or site-relative URL.
+ * @param {string} base - site origin.
+ * @returns {URL} validated http(s) URL.
+ */
+export function resolveMediaUrl(rawUrl, base) {
+  let parsed
+  try {
+    parsed = new URL(rawUrl, base || undefined)
+  } catch (error) {
+    throw new GeminiWebError(`invalid media URL: ${String(rawUrl).slice(0, 120)}`, CODES.MALFORMED, { cause: error })
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new GeminiWebError(`unsupported media URL scheme: ${parsed.protocol}`, CODES.MALFORMED)
+  }
+  return parsed
+}
+
+/**
+ * Upgrade a Google generated-image preview URL to its full-size variant (`=s2048-rj`).
+ * Leaves URLs with query parameters or existing size/download flags untouched.
+ * @param {string} url - resolved image URL.
+ * @returns {string} upgraded URL or the original URL.
+ */
+export function fullSizeImageUrl(url) {
+  if (url.includes('=s1024-rj')) return url.replace('=s1024-rj', '=s2048-rj')
+  if (url.includes('=s2048-rj') || url.includes('=s0') || url.includes('=d')) return url
+  if (url.includes('?')) return url
+  try {
+    const parsed = new URL(url)
+    if (/(?:^|\.)(?:googleusercontent|ggpht)\.com$/i.test(parsed.hostname) || /\/gg(?:-dl)?\//i.test(parsed.pathname)) {
+      return `${url}=s2048-rj`
+    }
+  } catch {
+    return url
+  }
+  return url
+}
+
+/** Whether session cookies should be sent when downloading from `target`. */
+function shouldAttachCookies(target, base) {
+  try {
+    if (base && target.origin === new URL(base).origin) return true
+  } catch {
+    // ignore invalid base
+  }
+  return /(?:^|\.)(?:google|googleusercontent|gstatic)\.com$/i.test(target.hostname)
+}
+
+/** Read a bounded binary response body so a runaway stream cannot exhaust memory. */
+async function readBoundedBytes(response, maxBytes) {
+  const lengthHeader = Number(response.headers.get('content-length'))
+  if (Number.isFinite(lengthHeader) && lengthHeader > maxBytes) {
+    await response.body?.cancel?.().catch(() => {})
+    throw new GeminiWebError(`media file exceeds ${maxBytes} byte limit`, CODES.SERVER)
+  }
+  if (response.body === null || typeof response.body?.getReader !== 'function') {
+    const buf = new Uint8Array(await response.arrayBuffer())
+    if (buf.byteLength > maxBytes) throw new GeminiWebError(`media file exceeds ${maxBytes} byte limit`, CODES.SERVER)
+    return buf
+  }
+  const reader = response.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new GeminiWebError(`media file exceeds ${maxBytes} byte limit`, CODES.SERVER)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock?.()
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
+/**
+ * Download one generated image, video, or audio resource with session auth.
+ *
+ * Videos and audio tracks generated by Veo/Lyria may answer HTTP 206 while
+ * Gemini is still rendering them; this polls until HTTP 200 or timeout.
+ * @param {{ base: string, cookies: string[] }} session - the live session.
+ * @param {{ kind: 'image' | 'video' | 'audio', url: string }} item - extracted media item.
+ * @param {AbortSignal} [signal] - cancellation.
+ * @param {{ pollIntervalMs?: number, pollTimeoutMs?: number, maxBytes?: number, fetch?: typeof fetch }} [options] - download controls.
+ * @returns {Promise<{ data: Uint8Array, mediaType: string, ext: string, url: string }>} downloaded asset.
+ */
+export async function downloadMedia(session, item, signal, options = {}) {
+  const pollIntervalMs = options.pollIntervalMs ?? MEDIA_POLL_MS
+  const pollTimeoutMs = options.pollTimeoutMs ?? MEDIA_POLL_TIMEOUT_MS
+  const maxBytes = options.maxBytes ?? MEDIA_MAX_BYTES
+  const fetchImpl = options.fetch
+  const base = session?.base ?? ''
+  const cookies = Array.isArray(session?.cookies) ? session.cookies : []
+  const resolved = resolveMediaUrl(item.url, base)
+  const candidateUrls = item.kind === 'image'
+    ? [...new Set([fullSizeImageUrl(resolved.href), resolved.href])]
+    : [resolved.href]
+
+  const fetchOnce = async (href) => {
+    const target = resolveMediaUrl(href, base)
+    const headers = {
+      'user-agent': UA,
+      ...base ? { referer: `${base}/` } : {},
+      ...cookies.length > 0 && shouldAttachCookies(target, base) ? { cookie: cookieHeader(cookies) } : {},
+    }
+    return request(target.href, { method: 'GET', signal, headers }, {
+      tries: 2,
+      timeoutMs: 30_000,
+      ...fetchImpl ? { fetch: fetchImpl } : {},
+    })
+  }
+
+  let lastError
+  for (let i = 0; i < candidateUrls.length; i++) {
+    const href = candidateUrls[i]
+    const hasFallback = i + 1 < candidateUrls.length
+    const startedAt = Date.now()
+    for (;;) {
+      signal?.throwIfAborted()
+      let response
+      try {
+        response = await fetchOnce(href)
+      } catch (error) {
+        if (signal?.aborted) throw error
+        if (hasFallback) {
+          lastError = error
+          break
+        }
+        throw error
+      }
+      if (response.status === 206 && (item.kind === 'video' || item.kind === 'audio')) {
+        await response.body?.cancel?.().catch(() => {})
+        if (Date.now() - startedAt >= pollTimeoutMs) {
+          throw new GeminiWebError(`media ${item.kind} timed out while still generating (HTTP 206)`, CODES.TIMEOUT, { retryable: true })
+        }
+        await sleep(pollIntervalMs, signal)
+        continue
+      }
+      if (response.status === 401 || response.status === 403) {
+        await response.body?.cancel?.().catch(() => {})
+        throw new GeminiWebError(`media download unauthorized (HTTP ${response.status})`, CODES.AUTH)
+      }
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {})
+        lastError = new GeminiWebError(`media download failed (HTTP ${response.status})`, CODES.SERVER)
+        // Fall back to the next candidate URL (e.g. raw image URL when =s2048-rj is rejected).
+        break
+      }
+      const rawType = String(response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
+      if (rawType === 'text/html' || rawType === 'application/xhtml+xml') {
+        await response.body?.cancel?.().catch(() => {})
+        throw new GeminiWebError('media download returned HTML instead of binary data (session may have expired)', CODES.AUTH)
+      }
+      const data = await readBoundedBytes(response, maxBytes)
+      if (data.byteLength === 0) {
+        throw new GeminiWebError('media download returned empty body', CODES.EMPTY)
+      }
+      const fallback = KIND_DEFAULTS[item.kind] ?? KIND_DEFAULTS.image
+      const sniffed = sniffMediaType(data, item.kind)
+      const mediaType = sniffed ?? (rawType && rawType !== 'application/octet-stream' ? rawType : fallback.mediaType)
+      const ext = MIME_EXTENSIONS[mediaType] ?? fallback.ext
+      return { data, mediaType, ext, url: href }
+    }
+  }
+  throw lastError ?? new GeminiWebError('media download failed', CODES.SERVER)
 }
 
 /**
@@ -635,3 +1362,30 @@ export function modeOf(model) {
 export function levelOf(effort) {
   return effort === undefined ? 0 : (LEVELS[effort] ?? 0)
 }
+
+/**
+ * Build a bound site service client.
+ *
+ * Keeps session management and the Harness adapter decoupled from global fetch
+ * and wire helpers so callers and tests can inject a custom transport.
+ * @param {typeof fetch} [fetchImpl] - fetch implementation; defaults to global fetch.
+ * @returns {{ login: typeof login, listCars: typeof listCars, enterCar: typeof enterCar, pageTokens: typeof pageTokens, uploadImage: typeof uploadImage, streamTurn: typeof streamTurn, downloadMedia: typeof downloadMedia }}
+ */
+export function createSiteClient(fetchImpl) {
+  if (fetchImpl === undefined) {
+    return { login, listCars, enterCar, pageTokens, uploadImage, streamTurn, downloadMedia }
+  }
+  const withFetch = (options) => ({ ...options, fetch: fetchImpl })
+  return {
+    login: (base, account, signal, options) => login(base, account, signal, withFetch(options)),
+    listCars: (base, cookies, signal, options) => listCars(base, cookies, signal, withFetch(options)),
+    enterCar: (base, cookies, carId, carType, signal, options) => enterCar(base, cookies, carId, carType, signal, withFetch(options)),
+    pageTokens: (base, cookies, signal, options) => pageTokens(base, cookies, signal, withFetch(options)),
+    uploadImage: (base, cookies, image, signal) => uploadImage(base, cookies, image, signal, fetchImpl),
+    streamTurn: (session, payload, onGrow, signal, options) => streamTurn(session, payload, onGrow, signal, fetchImpl, options),
+    downloadMedia: (session, item, signal, options) => downloadMedia(session, item, signal, withFetch(options)),
+  }
+}
+
+/** Default site client backed by global fetch. */
+export const defaultSiteClient = createSiteClient()

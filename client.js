@@ -31,9 +31,9 @@ window.__ModuleLoader__.load({
     const SECTION_ID = PACKAGE_NAME
 
     const zh = {
-      title: 'Gemini-Web',
-      intro: '这里的网站地址、用户名和密码只保存在本机凭据库，不随插件分发。',
-      accountTitle: '账号',
+      title: '配置',
+      intro: '站点地址、用户名和密码只保存在本机凭据库，不随插件分发。',
+      accountTitle: '账号设置',
       fieldBase: '网站地址',
       fieldBaseHint: '站点根地址，如 https://example.com，需带 http:// 或 https://。',
       fieldBasePlaceholder: 'https://',
@@ -49,17 +49,29 @@ window.__ModuleLoader__.load({
       forgetting: '清除中…',
       retry: '重试',
       loading: '加载中…',
-      sessionTitle: '会话',
+      sessionTitle: '连接状态',
+      sessionBadgeLive: '已连接',
+      sessionBadgeIdle: '未连接',
+      sessionCar: '当前车道',
       sessionNone: '还没有建立会话',
-      sessionLive: '已连接，正在使用车道 {car}',
       sessionExpires: '有效期至',
       sessionHint: '登录状态会保留并在后台续期，正常情况下只登录一次。',
       statusOk: '连接正常，模型已可用。',
       modelsHint: '在聊天界面的模型选择器里选择 Gemini-Web 的模型即可使用。',
+      limitsTitle: '模型窗口',
+      fieldContextWindow: '总窗口（tokens）',
+      fieldMaxTokens: '输出窗口（tokens）',
+      limitsHint: '总窗口与输出上限用于控制上下文压缩与单次输出预算，默认 400000 / 128000。',
+      saveLimits: '保存窗口设置',
+      savingLimits: '保存中…',
+      limitsSaved: '窗口设置已保存。',
       errBaseRequired: '请填写网站地址',
       errBaseInvalid: '网站地址不正确，需要以 http:// 或 https:// 开头',
       errUserRequired: '请填写用户名',
       errPasswordRequired: '请填写密码',
+      errContextWindowInvalid: '总窗口必须是正整数',
+      errMaxTokensInvalid: '输出窗口必须是正整数',
+      errMaxTokensExceedsWindow: '输出窗口不能大于总窗口',
       errLoginFailed: '连接失败：{reason}',
       errLoginFailedBare: '连接失败',
       errNotConfigured: '请先填写完整账号',
@@ -71,8 +83,8 @@ window.__ModuleLoader__.load({
     }
 
     const en = {
-      title: 'Gemini-Web',
-      intro: 'The site address, user name and password are kept in this machine\'s credential store, not shipped with the plugin.',
+      title: 'Settings',
+      intro: 'The site address, user name, and password are kept in this machine\'s credential store, not shipped with the plugin.',
       accountTitle: 'Account',
       fieldBase: 'Site address',
       fieldBaseHint: 'The site root, such as https://example.com, including http:// or https://.',
@@ -89,17 +101,29 @@ window.__ModuleLoader__.load({
       forgetting: 'Clearing…',
       retry: 'Retry',
       loading: 'Loading…',
-      sessionTitle: 'Session',
+      sessionTitle: 'Connection',
+      sessionBadgeLive: 'Connected',
+      sessionBadgeIdle: 'Not connected',
+      sessionCar: 'Active car',
       sessionNone: 'No session yet',
-      sessionLive: 'Connected, using car {car}',
       sessionExpires: 'Valid until',
       sessionHint: 'The login is kept and refreshed in the background, so it normally happens once.',
       statusOk: 'Connected. The models are ready to use.',
       modelsHint: 'Pick a Gemini-Web model in the chat model selector to start.',
+      limitsTitle: 'Model window',
+      fieldContextWindow: 'Context window (tokens)',
+      fieldMaxTokens: 'Max output tokens',
+      limitsHint: 'Context window and output limit control compaction and per-turn output budget (defaults: 400000 / 128000).',
+      saveLimits: 'Save window settings',
+      savingLimits: 'Saving…',
+      limitsSaved: 'Window settings saved.',
       errBaseRequired: 'Enter the site address',
       errBaseInvalid: 'The site address must start with http:// or https://',
       errUserRequired: 'Enter the user name',
       errPasswordRequired: 'Enter the password',
+      errContextWindowInvalid: 'Context window must be a positive integer',
+      errMaxTokensInvalid: 'Max output tokens must be a positive integer',
+      errMaxTokensExceedsWindow: 'Max output tokens cannot exceed context window',
       errLoginFailed: 'Could not connect: {reason}',
       errLoginFailedBare: 'Could not connect',
       errNotConfigured: 'Fill in the whole account first',
@@ -116,6 +140,9 @@ window.__ModuleLoader__.load({
       'base-invalid': 'errBaseInvalid',
       'user-token-required': 'errUserRequired',
       'password-required': 'errPasswordRequired',
+      'context-window-invalid': 'errContextWindowInvalid',
+      'max-tokens-invalid': 'errMaxTokensInvalid',
+      'max-tokens-exceeds-window': 'errMaxTokensExceedsWindow',
       'login-failed': 'errLoginFailedBare',
       'not-configured': 'errNotConfigured',
       'no-credentials': 'errNoCredentials',
@@ -131,56 +158,70 @@ window.__ModuleLoader__.load({
       'base-invalid': 'base',
       'user-token-required': 'userToken',
       'password-required': 'password',
+      'context-window-invalid': 'contextWindow',
+      'max-tokens-invalid': 'maxTokens',
+      'max-tokens-exceeds-window': 'maxTokens',
     }
 
     /** Longest upstream failure sentence the page echoes back. */
     const REASON_MAX_CHARS = 200
 
     const CSS = `
-.gmw-page { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 760px; color: var(--dsw-alias-label-primary); }
-.gmw-title { margin: 0; font-size: 18px; line-height: 26px; font-weight: 600; }
+.gmw-page { display: flex; flex-direction: column; gap: 14px; width: 100%; color: var(--dsw-alias-label-primary); }
+.gmw-head { display: flex; flex-direction: column; gap: 4px; }
+.gmw-title { margin: 0; font-size: 14px; line-height: 20px; font-weight: 500; }
 .gmw-intro { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
 .gmw-card {
-  display: flex; flex-direction: column; gap: 12px;
-  padding: 12px 14px 14px;
+  display: flex; flex-direction: column; gap: 14px;
+  padding: 16px 18px;
   border: 0.5px solid var(--dsw-alias-settings-card-stroke);
   border-radius: var(--dsw-radius-xl);
   background: var(--dsw-alias-settings-card-fill);
 }
-.gmw-cardTitle { font-size: 13px; line-height: 20px; font-weight: 600; }
+.gmw-cardHead { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.gmw-cardTitle { margin: 0; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-primary); }
+.gmw-grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+@media (max-width: 560px) { .gmw-grid2 { grid-template-columns: minmax(0, 1fr); } }
 .gmw-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.gmw-label { font-size: 13px; line-height: 20px; font-weight: 500; }
+.gmw-label { font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-primary); }
 .gmw-input {
   box-sizing: border-box; width: 100%;
-  height: 32px; padding: 0 10px;
+  height: 34px; padding: 0 10px;
   border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-base);
   color: var(--dsw-alias-label-primary);
-  font-size: 13px; line-height: 30px;
+  font-size: 13px; line-height: 32px;
   font-family: inherit;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
 }
+@media (pointer: coarse) { .gmw-input { font-size: 16px; } }
 .gmw-input::placeholder { color: var(--dsw-alias-label-tertiary); }
 .gmw-input:focus {
   outline: none;
   border-color: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)) 22%, transparent);
 }
 .gmw-input[aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary); box-shadow: none; }
-.gmw-input:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; }
+.gmw-input:disabled { opacity: 0.6; color: var(--dsw-alias-label-tertiary); cursor: default; }
 .gmw-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
-.gmw-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gmw-actions {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
 .gmw-btn {
   display: inline-flex; align-items: center; justify-content: center;
-  height: 28px; padding: 0 12px;
+  height: 32px; padding: 0 14px;
   border: 0.5px solid var(--dsw-alias-border-l3);
   border-radius: var(--dsw-radius-md);
-  background: transparent;
+  background: var(--dsw-alias-bg-base);
   color: var(--dsw-alias-label-primary);
-  font-size: 13px; line-height: 26px;
+  font-size: 13px; line-height: 20px;
   font-family: inherit; cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
-.gmw-btn:disabled { opacity: 0.4; cursor: default; }
+.gmw-btn:disabled { opacity: 0.45; cursor: default; }
 @media (hover: hover) { .gmw-btn:not(:disabled):hover { background: var(--dsw-alias-interactive-bg-hover); } }
 .gmw-btn:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 1px; }
 .gmw-btnPrimary {
@@ -192,14 +233,66 @@ window.__ModuleLoader__.load({
   font-weight: 500;
 }
 @media (hover: hover) { .gmw-btnPrimary:not(:disabled):hover { background: var(--dsw-alias-button-primary-hover); } }
-.gmw-btnGhost { border-color: transparent; color: var(--dsw-alias-label-secondary); }
-.gmw-ok { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-state-success-primary); }
-.gmw-error { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-state-error-primary); }
-.gmw-row { display: flex; align-items: baseline; gap: 8px; font-size: 13px; line-height: 20px; }
-.gmw-rowLabel { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.gmw-rowVal { font-variant-numeric: tabular-nums; }
+.gmw-btnDanger {
+  margin-inline-start: auto;
+  border-color: transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+}
+@media (hover: hover) {
+  .gmw-btnDanger:not(:disabled):hover {
+    background: var(--dsw-alias-interactive-bg-hover-danger);
+    color: var(--dsw-alias-state-error-primary);
+  }
+}
+.gmw-banner {
+  margin: 0; padding: 8px 12px;
+  border-radius: var(--dsw-radius-md);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  font-size: 13px; line-height: 20px;
+}
+.gmw-banner[data-tone="ok"] {
+  color: var(--dsw-alias-state-success-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 30%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 8%, transparent);
+}
+.gmw-banner[data-tone="error"] {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent);
+}
+.gmw-error { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); }
+.gmw-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+  font-size: 12px; line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+.gmw-pill[data-live="true"] {
+  color: var(--dsw-alias-state-success-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 35%, transparent);
+}
 .gmw-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-label-tertiary); flex: none; }
 .gmw-dot[data-live="true"] { background: var(--dsw-alias-state-success-primary); }
+.gmw-facts { display: flex; flex-direction: column; margin: 0; }
+.gmw-fact {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 8px 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  font-size: 13px; line-height: 20px;
+}
+.gmw-factLabel { color: var(--dsw-alias-label-secondary); flex: none; }
+.gmw-factVal { font-variant-numeric: tabular-nums; text-align: end; overflow-wrap: anywhere; }
+.gmw-code {
+  padding: 2px 6px;
+  border-radius: var(--dsw-radius-sm, 4px);
+  background: var(--dsw-alias-bg-module-platform);
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+}
 `
 
     /**
@@ -250,6 +343,8 @@ window.__ModuleLoader__.load({
       userToken: typeof body.userToken === 'string' ? body.userToken : '',
       hasPassword: body.hasPassword === true,
       configured: body.configured === true,
+      contextWindow: typeof body.contextWindow === 'number' && Number.isSafeInteger(body.contextWindow) && body.contextWindow > 0 ? body.contextWindow : 400_000,
+      maxTokens: typeof body.maxTokens === 'number' && Number.isSafeInteger(body.maxTokens) && body.maxTokens > 0 ? body.maxTokens : 128_000,
       session: body.session !== null && typeof body.session === 'object' ? body.session : { live: false },
     })
 
@@ -278,19 +373,27 @@ window.__ModuleLoader__.load({
       // the Host said when the page last read it.
       const live = session?.live === true && !(typeof session.expires === 'number' && session.expires <= Date.now())
       return h('div', { className: 'gmw-card' },
-        h('div', { className: 'gmw-cardTitle' }, t('sessionTitle')),
-        h('div', { className: 'gmw-row' },
-          h('span', { className: 'gmw-dot', 'data-live': String(live) }),
-          h('span', null, live
-            ? t('sessionLive').replace('{car}', session.car ?? '—')
-            : t('sessionNone')),
+        h('div', { className: 'gmw-cardHead' },
+          h('div', { className: 'gmw-cardTitle' }, t('sessionTitle')),
+          h('span', { className: 'gmw-pill', 'data-live': String(live) },
+            h('span', { className: 'gmw-dot', 'data-live': String(live) }),
+            live ? t('sessionBadgeLive') : t('sessionBadgeIdle'),
+          ),
         ),
-        live && typeof session.expires === 'number'
-          ? h('div', { className: 'gmw-row' },
-              h('span', { className: 'gmw-rowLabel' }, t('sessionExpires')),
-              h('span', { className: 'gmw-rowVal' }, new Date(session.expires).toLocaleString()),
+        live
+          ? h('dl', { className: 'gmw-facts' },
+              h('div', { className: 'gmw-fact' },
+                h('dt', { className: 'gmw-factLabel' }, t('sessionCar')),
+                h('dd', { className: 'gmw-factVal' }, h('code', { className: 'gmw-code' }, session.car ?? '—')),
+              ),
+              typeof session.expires === 'number'
+                ? h('div', { className: 'gmw-fact' },
+                    h('dt', { className: 'gmw-factLabel' }, t('sessionExpires')),
+                    h('dd', { className: 'gmw-factVal' }, new Date(session.expires).toLocaleString()),
+                  )
+                : null,
             )
-          : null,
+          : h('p', { className: 'gmw-intro' }, t('sessionNone')),
         h('p', { className: 'gmw-hint' }, t('sessionHint')),
       )
     }
@@ -307,28 +410,39 @@ window.__ModuleLoader__.load({
       const [base, setBase] = React.useState('')
       const [userToken, setUserToken] = React.useState('')
       const [password, setPassword] = React.useState('')
+      const [contextWindow, setContextWindow] = React.useState('400000')
+      const [maxTokens, setMaxTokens] = React.useState('128000')
       const [busy, setBusy] = React.useState(undefined)
       const [error, setError] = React.useState(undefined)
       const [notice, setNotice] = React.useState(undefined)
+      const [limitsError, setLimitsError] = React.useState(undefined)
+      const [limitsNotice, setLimitsNotice] = React.useState(undefined)
       const [loadFailure, setLoadFailure] = React.useState(undefined)
       // A ref, not the `busy` state: two clicks land in the same tick, before any
       // re-render can disable the button, and each would start a full login.
       const busyRef = React.useRef(false)
+      const dirtyRef = React.useRef(false)
       const loadRef = React.useRef(undefined)
       const aliveRef = React.useRef(true)
 
       /** Put the Host's answer on the page. */
-      const adopt = React.useCallback((body) => {
+      const adopt = React.useCallback((body, preserveInputs = false) => {
         if (body?.ok !== true) return false
-        setState(pickState(body))
-        setBase(typeof body.base === 'string' ? body.base : '')
-        setUserToken(typeof body.userToken === 'string' ? body.userToken : '')
-        setPassword('')
+        const next = pickState(body)
+        setState(next)
+        if (!preserveInputs) {
+          setBase(next.base)
+          setUserToken(next.userToken)
+          setPassword('')
+          setContextWindow(String(next.contextWindow))
+          setMaxTokens(String(next.maxTokens))
+          dirtyRef.current = false
+        }
         return true
       }, [])
 
       /** Re-read the Host's view of this machine. */
-      const load = React.useCallback(async () => {
+      const load = React.useCallback(async (preserveDirty = false) => {
         loadRef.current?.abort()
         const controller = new AbortController()
         loadRef.current = controller
@@ -339,18 +453,18 @@ window.__ModuleLoader__.load({
           return
         }
         setLoadFailure(undefined)
-        adopt(body)
+        adopt(body, preserveDirty && dirtyRef.current)
       }, [adopt])
 
       React.useEffect(() => {
         aliveRef.current = true
-        void load()
+        void load(false)
         // Coming back to the tab is when a background refresh or an expiry has
         // most likely happened; re-reading is one cheap request.
         const onVisible = () => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
           if (busyRef.current) return
-          void load()
+          void load(true)
         }
         if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
         return () => {
@@ -361,12 +475,17 @@ window.__ModuleLoader__.load({
       }, [load])
 
       /** Run one Host operation with the shared busy/error handling. */
-      const run = async (operation, payload, onOk) => {
+      const run = async (operation, payload, onOk, onErr) => {
         if (busyRef.current) return
         busyRef.current = true
         setBusy(operation)
-        setError(undefined)
-        setNotice(undefined)
+        if (onErr === undefined) {
+          setError(undefined)
+          setNotice(undefined)
+        } else {
+          setLimitsError(undefined)
+          setLimitsNotice(undefined)
+        }
         try {
           const body = await callHost({ op: operation, ...payload })
           if (!aliveRef.current) return
@@ -379,7 +498,7 @@ window.__ModuleLoader__.load({
               setState(pickState(body))
               setPassword('')
             }
-            setError(body)
+            ;(onErr ?? setError)(body)
             return
           }
           adopt(body)
@@ -401,6 +520,16 @@ window.__ModuleLoader__.load({
         void run('save', { base, userToken, password }, () => setNotice('statusOk'))
       }
 
+      const submitLimits = (event) => {
+        event.preventDefault()
+        const cw = /^\d+$/.test(contextWindow.trim()) ? Number(contextWindow.trim()) : NaN
+        if (!Number.isSafeInteger(cw) || cw <= 0) { setLimitsError({ error: 'context-window-invalid', field: 'contextWindow' }); setLimitsNotice(undefined); return }
+        const mt = /^\d+$/.test(maxTokens.trim()) ? Number(maxTokens.trim()) : NaN
+        if (!Number.isSafeInteger(mt) || mt <= 0) { setLimitsError({ error: 'max-tokens-invalid', field: 'maxTokens' }); setLimitsNotice(undefined); return }
+        if (mt > cw) { setLimitsError({ error: 'max-tokens-exceeds-window', field: 'maxTokens' }); setLimitsNotice(undefined); return }
+        void run('saveLimits', { contextWindow: cw, maxTokens: mt }, () => setLimitsNotice('limitsSaved'), setLimitsError)
+      }
+
       const errorText = (body) => {
         if (body === undefined) return undefined
         const key = ERROR_KEY[body.error]
@@ -414,27 +543,36 @@ window.__ModuleLoader__.load({
       }
       const fieldError = (field) => (error !== undefined && FIELD_OF_CODE[error.error] === field ? errorText(error) : undefined)
       const formError = error === undefined || FIELD_OF_CODE[error.error] !== undefined ? undefined : errorText(error)
+      const limitsFieldError = (field) => (limitsError !== undefined && FIELD_OF_CODE[limitsError.error] === field ? errorText(limitsError) : undefined)
+      const limitsFormError = limitsError === undefined || FIELD_OF_CODE[limitsError.error] !== undefined ? undefined : errorText(limitsError)
 
       if (loadFailure !== undefined) {
         return h('div', { className: 'gmw-page' },
-          h('h1', { className: 'gmw-title' }, t('title')),
-          h('p', { className: 'gmw-error', role: 'alert' }, t(ERROR_KEY[loadFailure] ?? 'errGeneric')),
-          h('div', { className: 'gmw-actions' }, h('button', {
-            type: 'button', className: 'gmw-btn', onClick: () => { setLoadFailure(undefined); void load() },
-          }, t('retry'))),
+          h('div', { className: 'gmw-head' }, h('h2', { className: 'gmw-title' }, t('title'))),
+          h('div', { className: 'gmw-card' },
+            h('p', { className: 'gmw-banner', 'data-tone': 'error', role: 'alert' }, t(ERROR_KEY[loadFailure] ?? 'errGeneric')),
+            h('div', { className: 'gmw-actions' }, h('button', {
+              type: 'button', className: 'gmw-btn', onClick: () => { setLoadFailure(undefined); void load() },
+            }, t('retry'))),
+          ),
         )
       }
       if (state === undefined) {
         return h('div', { className: 'gmw-page' },
-          h('h1', { className: 'gmw-title' }, t('title')),
-          h('p', { className: 'gmw-hint', role: 'status' }, t('loading')),
+          h('div', { className: 'gmw-head' }, h('h2', { className: 'gmw-title' }, t('title'))),
+          h('div', { className: 'gmw-card' },
+            h('p', { className: 'gmw-hint', role: 'status' }, t('loading')),
+          ),
         )
       }
 
       const configured = state.configured === true
       return h('div', { className: 'gmw-page' },
-        h('h1', { className: 'gmw-title' }, t('title')),
-        h('p', { className: 'gmw-intro' }, t('intro')),
+        h('div', { className: 'gmw-head' },
+          h('h2', { className: 'gmw-title' }, t('title')),
+          h('p', { className: 'gmw-intro' }, t('intro')),
+        ),
+        h(SessionCard, { t, state }),
         // Native URL validation would fire its own untranslated bubble before the
         // page's own messages could, so the form is validated here instead.
         h('form', { className: 'gmw-card', onSubmit: submit, noValidate: true },
@@ -444,24 +582,26 @@ window.__ModuleLoader__.load({
             error: fieldError('base'), type: 'url', value: base, disabled: busy !== undefined,
             placeholder: t('fieldBasePlaceholder'),
             autoComplete: 'off', spellCheck: false,
-            onChange: (event) => setBase(event.target.value),
+            onChange: (event) => { dirtyRef.current = true; setBase(event.target.value) },
           }),
-          h(Field, {
-            id: 'gmw-user', label: t('fieldUser'),
-            error: fieldError('userToken'), type: 'text', value: userToken, disabled: busy !== undefined,
-            autoComplete: 'username', spellCheck: false,
-            onChange: (event) => setUserToken(event.target.value),
-          }),
-          h(Field, {
-            id: 'gmw-password', label: t('fieldPassword'),
-            hint: state.hasPassword === true ? t('fieldPasswordKeep') : t('fieldPasswordHint'),
-            error: fieldError('password'), type: 'password', value: password, disabled: busy !== undefined,
-            autoComplete: 'current-password',
-            placeholder: state.hasPassword === true ? '••••••••' : undefined,
-            onChange: (event) => setPassword(event.target.value),
-          }),
-          formError === undefined ? null : h('p', { className: 'gmw-error', role: 'alert' }, formError),
-          notice === undefined ? null : h('p', { className: 'gmw-ok', role: 'status' }, t(notice)),
+          h('div', { className: 'gmw-grid2' },
+            h(Field, {
+              id: 'gmw-user', label: t('fieldUser'),
+              error: fieldError('userToken'), type: 'text', value: userToken, disabled: busy !== undefined,
+              autoComplete: 'username', spellCheck: false,
+              onChange: (event) => { dirtyRef.current = true; setUserToken(event.target.value) },
+            }),
+            h(Field, {
+              id: 'gmw-password', label: t('fieldPassword'),
+              hint: state.hasPassword === true ? t('fieldPasswordKeep') : t('fieldPasswordHint'),
+              error: fieldError('password'), type: 'password', value: password, disabled: busy !== undefined,
+              autoComplete: 'current-password',
+              placeholder: state.hasPassword === true ? '••••••••' : undefined,
+              onChange: (event) => { dirtyRef.current = true; setPassword(event.target.value) },
+            }),
+          ),
+          formError === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'error', role: 'alert' }, formError),
+          notice === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t(notice)),
           h('div', { className: 'gmw-actions' },
             h('button', {
               type: 'submit', className: 'gmw-btn gmw-btnPrimary', disabled: busy !== undefined,
@@ -472,13 +612,37 @@ window.__ModuleLoader__.load({
             }, busy === 'test' ? t('testing') : t('test')),
             configured
               ? h('button', {
-                  type: 'button', className: 'gmw-btn gmw-btnGhost', disabled: busy !== undefined,
+                  type: 'button', className: 'gmw-btn gmw-btnDanger', disabled: busy !== undefined,
                   onClick: () => void run('forget', {}),
                 }, busy === 'forget' ? t('forgetting') : t('forget'))
               : null,
           ),
         ),
-        h(SessionCard, { t, state }),
+        h('form', { className: 'gmw-card', onSubmit: submitLimits, noValidate: true },
+          h('div', { className: 'gmw-cardTitle' }, t('limitsTitle')),
+          h('div', { className: 'gmw-grid2' },
+            h(Field, {
+              id: 'gmw-context-window', label: t('fieldContextWindow'),
+              error: limitsFieldError('contextWindow'), type: 'number', min: 1, step: 1,
+              value: contextWindow, disabled: busy !== undefined,
+              onChange: (event) => { dirtyRef.current = true; setContextWindow(event.target.value) },
+            }),
+            h(Field, {
+              id: 'gmw-max-tokens', label: t('fieldMaxTokens'),
+              error: limitsFieldError('maxTokens'), type: 'number', min: 1, step: 1,
+              value: maxTokens, disabled: busy !== undefined,
+              onChange: (event) => { dirtyRef.current = true; setMaxTokens(event.target.value) },
+            }),
+          ),
+          h('p', { className: 'gmw-hint' }, t('limitsHint')),
+          limitsFormError === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'error', role: 'alert' }, limitsFormError),
+          limitsNotice === undefined ? null : h('p', { className: 'gmw-banner', 'data-tone': 'ok', role: 'status' }, t(limitsNotice)),
+          h('div', { className: 'gmw-actions' },
+            h('button', {
+              type: 'submit', className: 'gmw-btn gmw-btnPrimary', disabled: busy !== undefined,
+            }, busy === 'saveLimits' ? t('savingLimits') : t('saveLimits')),
+          ),
+        ),
         h('p', { className: 'gmw-hint' }, t('modelsHint')),
       )
     }

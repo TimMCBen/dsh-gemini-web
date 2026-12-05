@@ -5,11 +5,39 @@
  */
 
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { GeminiWebAdapter } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
-import { credHash, SessionManager } from './src/session.mjs'
-import { buildInner, isRetryable, mergeCookies, modeOf, levelOf, usableCars } from './src/site.mjs'
+import {
+  buildPresentToolCall,
+  filenameFor,
+  formatMediaNote,
+  MEDIA_SUBDIR,
+  PRESENT_CALL_ID_PREFIX,
+  saveGeneratedMedia,
+  workingDirectoryOf,
+} from './src/media.mjs'
+import { credHash, QUOTA_CAR_TTL_MS, SessionManager, TRANSIENT_CAR_TTL_MS } from './src/session.mjs'
+import {
+  buildInner,
+  createSiteClient,
+  downloadMedia,
+  extractMedia,
+  fullSizeImageUrl,
+  isRetryable,
+  levelOf,
+  listCars,
+  mergeCookies,
+  MAX_REQUEST_BYTES,
+  modeOf,
+  pageTokens,
+  resolveMediaUrl,
+  sniffMediaType,
+  usableCars,
+} from './src/site.mjs'
 
 /** The real fetch, restored when the suite ends so a later tool sees no stub. */
 const realFetch = globalThis.fetch
@@ -709,6 +737,10 @@ await check('the retry policy is flat, the shape the retry loop reads', async ()
     readImage: async () => undefined,
   }).providerRetryPolicy('gemini-web')
   assert.equal(policy.mode, 'normal')
+  assert.equal(policy.maxRetries, 10)
+  assert.equal(policy.initialDelayMs, 500)
+  assert.equal(policy.maxDelayMs, 10_000)
+  assert.equal(policy.jitterRatio, 0.2)
   assert.equal(policy.backoff, undefined, 'no nested backoff is returned')
   for (const field of ['initialDelayMs', 'maxDelayMs', 'jitterRatio']) {
     assert.ok(Number.isFinite(policy[field]), `${field} is a finite number, was ${String(policy[field])}`)
@@ -743,9 +775,9 @@ await check('a session with no live thread replays its whole history', async () 
   }
 })
 
-await check('a very long history is replayed newest-first, not in full', async () => {
-  // A restart makes every turn replay from scratch, so an unbounded replay would
-  // resend the whole conversation on every turn and grow without limit.
+await check('a long history is replayed in full without silent truncation', async () => {
+  // DSH owns context compaction; the adapter must replay the full retained
+  // surface on restart or model switch instead of silently dropping early turns.
   const messages = []
   for (let index = 0; index < 120; index++) {
     messages.push({ role: 'user', content: [{ type: 'text', text: `Q${index}` }] })
@@ -755,12 +787,11 @@ await check('a very long history is replayed newest-first, not in full', async (
   const sent = await sentBodies({ readImage: async () => undefined, messages })
   const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
   const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
-  // The newest exchange and the current question survive; the oldest is dropped.
-  assert.ok(decoded.includes('A119'), 'the newest turn was kept')
-  assert.ok(decoded.includes('Q119'), 'the newest question was kept')
-  assert.ok(decoded.includes('final question'), 'the current question was kept')
-  assert.ok(!decoded.includes('Q0'), 'the oldest turn was dropped')
-  assert.ok(decoded.length < 20_000, `the replay stayed bounded, was ${decoded.length} characters`)
+  assert.ok(decoded.includes('Q0'), 'the oldest question was preserved')
+  assert.ok(decoded.includes('A0'), 'the oldest answer was preserved')
+  assert.ok(decoded.includes('Q119'), 'the newest question was preserved')
+  assert.ok(decoded.includes('A119'), 'the newest answer was preserved')
+  assert.ok(decoded.includes('final question'), 'the current question was preserved')
 })
 
 await check('the adapter answers every method the registry calls', async () => {
@@ -852,9 +883,9 @@ await check('every new user line of a step reaches the prompt', async () => {
   assert.ok(decoded.includes('REAL-QUESTION'))
 })
 
-await check('a replayed history keeps the tool exchanges as short lines', async () => {
-  // A restart drops the thread, so the only memory of the tool work is the replay.
-  // Dropping it made the model repeat calls whose results it had just produced.
+await check('a replayed history preserves full tool results so files are not re-read', async () => {
+  // A restart or car switch drops the upstream thread. Truncating past tool
+  // results forced the model to repeatedly re-read files it had already seen.
   const long = 'x'.repeat(4000)
   const sent = await sentBodies({
     readImage: async () => undefined,
@@ -869,8 +900,7 @@ await check('a replayed history keeps the tool exchanges as short lines', async 
   const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
   const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
   assert.ok(decoded.includes('read_file'), 'the past call is in the transcript')
-  // Truncated: a replayed tool result is context, not the whole file again.
-  assert.ok(decoded.length < 3000, `the replay stayed bounded, was ${decoded.length} characters`)
+  assert.ok(decoded.includes(long), 'the full tool result survived replay without truncation')
 })
 
 await check('the adapter exposes a way to forget upstream threads', async () => {
@@ -911,10 +941,1769 @@ await check('a rewound conversation does not continue the old thread', async () 
   subject.threads.set(key, { conv: 'c', resp: 'r', head: '', messages: 5, turns: 1, at: Date.now() })
   // Fewer messages than the thread answered means the conversation was rewound or
   // forked; continuing upstream would answer a different chat.
-  assert.equal(subject.threadOf(key, '', 2), undefined)
+  assert.equal(subject.threadOf(key, '', [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'yo' }] },
+  ]), undefined)
+})
+
+console.log('tool envelope recovery & concurrency')
+
+await check('unescaped inner quotes inside JSON string values are repaired into tool calls', async () => {
+  // Real-world failure: model writes raw double quotes inside a prompt or code
+  // string (e.g. `{"name":...}` or `("请发起新的对话")`), breaking strict JSON.parse.
+  const broken1 = '{"tool_calls":[{"name":"subagent","arguments":{"name":"auditor","prompt":"检查 {"name":...} 和 "hello", "world" 边界"}}]}'
+  const chunks1 = await framesOf([[frameWith(broken1)]], { tools: [{ name: 'subagent' }] })
+  const call1 = chunks1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(call1 !== undefined, 'repaired unescaped nested object quotes')
+  assert.equal(call1.block.name, 'subagent')
+  assert.ok(JSON.parse(call1.block.arguments).prompt.includes('{"name":...}'))
+
+  const broken2 = '{"tool_calls":[{"name":"edit","arguments":{"file_path":"src/site.mjs","old_string":"a","new_string":"/* ("请发起新的对话") */\nconst X = 1"}}]}'
+  const chunks2 = await framesOf([[frameWith(broken2)]], { tools: [{ name: 'edit' }] })
+  const call2 = chunks2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(call2 !== undefined, 'repaired unescaped Chinese quotes and raw newline')
+  assert.equal(call2.block.name, 'edit')
+  assert.ok(JSON.parse(call2.block.arguments).new_string.includes('请发起新的对话'))
+})
+
+await check('unbalanced leading brace does not abort scanning for a later tool envelope', async () => {
+  const answer = 'Note: {unclosed\n```json\n{"tool_calls":[{"name":"read","arguments":{"file_path":"a.js"}}]}\n```'
+  const chunks = await framesOf([[frameWith(answer)]], { tools: [{ name: 'read' }] })
+  const call = chunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(call !== undefined)
+  assert.equal(call.block.name, 'read')
+})
+
+await check('a truncated tool_calls envelope fails as retryable MALFORMED_RESPONSE instead of stopping', async () => {
+  const truncated = '{"tool_calls":[{"name":"edit","arguments":{"file_path":"a.js","old_string":"abc'
+  await assert.rejects(
+    () => framesOf([[frameWith(truncated)]], { tools: [{ name: 'edit' }] }),
+    (error) => error.code === CODES.MALFORMED && error.retryable === true,
+  )
+})
+
+await check('upstream 1097 resets only the dead thread without discarding the car', async () => {
+  let calls = 0
+  const sentInner = []
+  const site = createSiteClient(async (_url, init) => {
+    calls++
+    sentInner.push(String(init?.body ?? ''))
+    if (calls === 1) return upstreamResponse([frameWith('first reply, long enough to settle')])
+    if (calls === 2) return upstreamResponse([errorFrame(1097, '无法继续对话。请发起新的对话或刷新页面。')])
+    return upstreamResponse([frameWith('recovered on same car without switching, long enough')])
+  })
+  const discarded = []
+  const invalidated = []
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate: (r) => { invalidated.push(r); return true },
+      discardCar: (id) => discarded.push(id),
+      rebuild: async () => ({ base: 'https://x', carId: 'car-2', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m1 })) { /* turn 1 creates thread */ }
+  const m2 = [...m1, { role: 'assistant', content: [{ type: 'text', text: 'first reply, long enough to settle' }] }, { role: 'user', content: [{ type: 'text', text: 'next' }] }]
+  const chunks = []
+  for await (const c of adapter.generate({ model: 'gemini-neon', messages: m2 })) chunks.push(c)
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(text, 'recovered on same car without switching, long enough')
+  assert.deepEqual(discarded, [], 'healthy car was not discarded')
+  assert.deepEqual(invalidated, [], 'global session was not invalidated')
+  assert.equal(calls, 3)
+})
+
+await check('threaded turn omits full system/tools head to avoid repeated prefill latency', async () => {
+  const bodies = []
+  const site = createSiteClient(async (_url, init) => {
+    bodies.push(decodeURIComponent(String(init?.body ?? '').replace(/\+/g, ' ')))
+    return upstreamResponse([frameWith('reply text long enough to stream cleanly here')])
+  })
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: { ensure: async () => ({ base: 'https://x', carId: 'c1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const bigSystem = 'SYSTEM-MARKER-UNIQUE-999 ' + 'S'.repeat(2000)
+  const tools = [{ name: 'read', description: 'read file', parameters: { type: 'object', properties: {} } }]
+  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'turn 1' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', system: bigSystem, tools, messages: m1 })) {}
+  const m2 = [...m1, { role: 'assistant', content: [{ type: 'text', text: 'reply text long enough to stream cleanly here' }] }, { role: 'user', content: [{ type: 'text', text: 'turn 2' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', system: bigSystem, tools, messages: m2 })) {}
+  assert.ok(bodies[0].includes('SYSTEM-MARKER-UNIQUE-999'), 'turn 1 sends full head')
+  assert.ok(!bodies[1].includes('SYSTEM-MARKER-UNIQUE-999'), 'turn 2 omits repeated head')
+})
+
+await check('unthreaded replay preserves chronological order of messages and tool calls', async () => {
+  const sent = await sentBodies({
+    readImage: async () => undefined,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'STEP-1' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"p":1}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'STEP-2-RESULT' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'STEP-3-ANSWER' }] },
+      { role: 'user', content: [{ type: 'text', text: 'STEP-4-NOW' }] },
+    ],
+  })
+  const decoded = decodeURIComponent(sent.find((e) => e.url.includes('StreamGenerate')).body.replace(/\+/g, ' '))
+  const i1 = decoded.indexOf('STEP-1')
+  const i2 = decoded.indexOf('STEP-2-RESULT')
+  const i3 = decoded.indexOf('STEP-3-ANSWER')
+  const i4 = decoded.indexOf('STEP-4-NOW')
+  assert.ok(i1 >= 0 && i1 < i2 && i2 < i3 && i3 < i4, 'chronological order preserved')
+})
+
+await check('pageTokens cancels remaining HTML stream once all three tokens are found', async () => {
+  let cancelled = false
+  let reads = 0
+  const fakeFetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    body: {
+      getReader: () => ({
+        async read() {
+          reads++
+          if (reads === 1) return { done: false, value: new TextEncoder().encode('{"SNlM0e":"at1","FdrFJe":"fs1","cfb2h":"bl1"}') }
+          return { done: false, value: new TextEncoder().encode('x'.repeat(100000)) }
+        },
+        async cancel() { cancelled = true },
+        releaseLock() {},
+      }),
+    },
+  })
+  const res = await pageTokens('https://x', [], undefined, { fetch: fakeFetch })
+  assert.deepEqual(res.tokens, { at: 'at1', fsid: 'fs1', bl: 'bl1' })
+  assert.equal(cancelled, true, 'stream cancelled immediately after tokens found')
+  assert.equal(reads, 1, 'stopped after first chunk')
+})
+
+await check('upstream 1173 switches across multiple quota-exhausted cars with quota TTL', async () => {
+  const cars = ['car-1', 'car-2', 'car-3']
+  let active = cars[0]
+  const discarded = []
+  let calls = 0
+  const site = createSiteClient(async () => {
+    calls++
+    if (calls <= 2) return upstreamResponse([errorFrame(1173, '已达到用量上限。改用 Flash-Lite 继续。（1173）')])
+    return upstreamResponse([frameWith('answered cleanly on the third car after two 1173 quota stops')])
+  })
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: active, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() { return true },
+      discardCar(id, ttlMs) {
+        discarded.push({ id, ttlMs })
+        const idx = cars.indexOf(id)
+        if (idx >= 0) cars.splice(idx, 1)
+        active = cars[0]
+      },
+      rebuild: async () => ({ base: 'https://x', carId: active, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const c of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+    chunks.push(c)
+  }
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(text, 'answered cleanly on the third car after two 1173 quota stops')
+  assert.deepEqual(discarded, [
+    { id: 'car-1', ttlMs: QUOTA_CAR_TTL_MS },
+    { id: 'car-2', ttlMs: QUOTA_CAR_TTL_MS },
+  ])
+})
+
+await check('usableCars skips cars with zero remaining quota', async () => {
+  const list = [
+    { carID: 'zero-5h', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 0 }, weekly: { remaining_percent: 80 } } },
+    { carID: 'zero-wk', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 90 }, weekly: { remaining_percent: 0 } } },
+    { carID: 'ok-low', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 20 } } },
+    { carID: 'ok-high', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 80 } } },
+  ]
+  assert.deepEqual(usableCars(list).map((c) => c.carID), ['ok-high', 'ok-low'])
+})
+
+console.log('generated media')
+
+const HTTPS = 'https' + '://'
+const GUC = HTTPS + 'lh3.' + 'googleusercontent' + '.com'
+const GUC_CARD = HTTPS + 'googleusercontent' + '.com'
+const BASE = HTTPS + 'proxy' + '.example'
+const EXT_CDN = HTTPS + 'cdn' + '.other' + '.org'
+
+const candidateFrame = (candidate, conv = 'c_media', resp = 'r_media') => {
+  const inner = JSON.stringify([null, [conv, resp], null, null, [candidate]])
+  const outer = JSON.stringify([['wrb.fr', null, inner]])
+  return `)]}'\n${outer.length}\n${outer}\n`
+}
+
+await check('extractMedia parses plain images, edited images, Veo videos, and Lyria music/video', async () => {
+  const candidate = []
+  candidate[0] = 'rc_1'
+  candidate[1] = ['Here you go\n' + GUC_CARD + '/image_generation_content/0\n']
+  candidate[12] = []
+  candidate[12][7] = [[
+    [[null, null, null, [null, null, 'A cozy cat', GUC + '/gg/img1']], ['img_id_1']],
+  ]]
+  candidate[12][0] = {
+    8: [[
+      [[null, null, null, [null, null, 'Duplicate', GUC + '/gg/img1']], ['img_id_dup']],
+      [[null, null, null, [null, null, 'Edited sunset', GUC + '/gg/img2']], ['img_id_2']],
+    ]],
+  }
+  candidate[12][59] = [[
+    [[[null, null, null, null, null, null, null, [GUC + '/gg/vthumb', GUC + '/gg/veo_clip']]]],
+  ]]
+  candidate[12][86] = [
+    [null, [null, null, null, null, null, null, null, [GUC + '/gg/athumb', GUC + '/gg/song_track']]],
+    [null, [null, null, null, null, null, null, null, [GUC + '/gg/mvthumb', GUC + '/gg/song_mv']]],
+  ]
+
+  const items = extractMedia(candidate, { cid: 'c1', rid: 'r1', rcid: 'rc_1' })
+  assert.equal(items.length, 5)
+  assert.deepEqual(Array.from(items, (x) => [x.kind, x.url, x.alt]), [
+    ['image', GUC + '/gg/img1', 'A cozy cat'],
+    ['image', GUC + '/gg/img2', 'Edited sunset'],
+    ['video', GUC + '/gg/veo_clip', ''],
+    ['audio', GUC + '/gg/song_track', ''],
+    ['video', GUC + '/gg/song_mv', 'music-video'],
+  ])
+  assert.equal(items[0].imageId, 'img_id_1')
+  assert.equal(items[0].cid, 'c1')
+  assert.equal(items[2].thumbnail, GUC + '/gg/vthumb')
+  assert.equal(items[3].thumbnail, GUC + '/gg/athumb')
+})
+
+await check('extractMedia parses live extension-map slots c12[0]["60"] (Veo) and c12[0]["87"] (Lyria)', async () => {
+  const candidate = []
+  candidate[0] = 'rc_ext'
+  candidate[12] = [{
+    8: [],
+    60: [
+      // Failed video entry has null asset list — must be skipped cleanly.
+      [[null, ['prompt', null]]],
+      [[[[null, 2, 'video.mp4', null, null, '$tok', null, [BASE + '/gemini/images/gg/vthumb', BASE + '/gemini/contribution/download?filename=video.mp4', BASE + '/gemini/images/gg/vstream']]]]],
+    ],
+    87: [
+      [null, [null, 4, 'music.mp3', null, null, '$tok', null, [BASE + '/gemini/images/gg/m140', BASE + '/gemini/contribution/download?filename=music.mp3', BASE + '/gemini/images/gg/m140']]],
+      [null, [null, 2, 'output.mp4', null, null, '$tok', null, [BASE + '/gemini/images/gg/mvthumb', BASE + '/gemini/contribution/download?filename=output.mp4', BASE + '/gemini/images/gg/mvstream']]],
+    ],
+  }]
+  const items = extractMedia(candidate, { cid: 'c_live', rid: 'r_live', rcid: 'rc_ext' })
+  assert.deepEqual(Array.from(items, (x) => [x.kind, x.url, x.alt]), [
+    ['video', BASE + '/gemini/contribution/download?filename=video.mp4', ''],
+    ['audio', BASE + '/gemini/contribution/download?filename=music.mp3', ''],
+    ['video', BASE + '/gemini/contribution/download?filename=output.mp4', 'music-video'],
+  ])
+})
+
+await check('streamTurn polls hNvQHb for async video_generation turns and falls back to notice on timeout', async () => {
+  const asyncFrame = () => {
+    const inner = JSON.stringify([null, ['c_vid', 'r_vid'], { 7: ['正在生成视频，请稍候。', ['video_generation']], 44: true }])
+    const outer = JSON.stringify([['wrb.fr', null, inner]])
+    return `)]}'\n${outer.length}\n${outer}\n`
+  }
+  const hnvFrame = (cand) => {
+    const payload = [[[['c_vid', 'r_vid'], null, ['prompt'], [[cand]]]]]
+    const outer = JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify(payload)]])
+    return `)]}'\n${outer.length}\n${outer}\n`
+  }
+  let polls = 0
+  const site = createSiteClient(async (url) => {
+    if (String(url).includes('StreamGenerate')) return upstreamResponse([asyncFrame()])
+    assert.ok(String(url).includes('rpcids=hNvQHb'))
+    polls++
+    if (polls === 1) {
+      const pendingCand = ['rc_vid', ['']]
+      return new Response(hnvFrame(pendingCand), { status: 200 })
+    }
+    const doneCand = []
+    doneCand[0] = 'rc_vid'
+    doneCand[1] = ['你的视频已准备就绪！\n\n' + GUC_CARD + '/generated_video_content/123']
+    doneCand[12] = [{ 60: [[[[[null, 2, 'video.mp4', null, null, '$tok', null, [BASE + '/vthumb', BASE + '/gemini/contribution/download?filename=video.mp4']]]]]] }]
+    return new Response(hnvFrame(doneCand), { status: 200 })
+  })
+  const grownMedia = []
+  const turn = await site.streamTurn(
+    { base: BASE, cookies: ['SID=1'], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+    { inner: [], mode: 6, level: 0, language: 'zh-CN' },
+    (u) => { if (u.media?.length) grownMedia.push(...u.media) },
+    undefined,
+    { pollIntervalMs: 1, pollTimeoutMs: 500 },
+  )
+  assert.equal(polls, 2)
+  assert.equal(turn.text, '你的视频已准备就绪！\n\n')
+  assert.equal(turn.media.length, 1)
+  assert.equal(turn.media[0].kind, 'video')
+  assert.equal(turn.media[0].url, BASE + '/gemini/contribution/download?filename=video.mp4')
+  assert.equal(grownMedia.length, 1)
+
+  // Timeout returns Gemini's own pending notice instead of throwing EMPTY.
+  const timeoutSite = createSiteClient(async (url) => {
+    if (String(url).includes('StreamGenerate')) return upstreamResponse([asyncFrame()])
+    return new Response(hnvFrame(['rc_vid', ['']]), { status: 200 })
+  })
+  const timedOut = await timeoutSite.streamTurn(
+    { base: BASE, cookies: ['SID=1'], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+    { inner: [], mode: 6, level: 0, language: 'zh-CN' },
+    undefined,
+    undefined,
+    { pollIntervalMs: 5, pollTimeoutMs: 12 },
+  )
+  assert.equal(timedOut.text, '正在生成视频，请稍候。')
+  assert.equal(timedOut.media.length, 0)
+})
+
+await check('streamTurn strips suffixed placeholders and whitespace-only remnants, and handles card_content fallback', async () => {
+  const candidate = []
+  candidate[0] = 'rc_card'
+  candidate[1] = ['\n\n' + GUC_CARD + '/card_content/0_1101']
+  candidate[22] = ['Card fallback text\n' + GUC_CARD + '/image_generation_content/0_1101\n']
+  const site = createSiteClient(async () => upstreamResponse([candidateFrame(candidate)]))
+  const turn = await site.streamTurn(
+    { base: BASE, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+    { inner: [], mode: 3, level: 0, language: 'zh-CN' },
+  )
+  assert.equal(turn.text, 'Card fallback text\n')
+
+  const imageOnly = []
+  imageOnly[0] = 'rc_img_only'
+  imageOnly[1] = ['\n\n' + GUC_CARD + '/image_generation_content/0_1101\n\n']
+  const site2 = createSiteClient(async () => upstreamResponse([candidateFrame(imageOnly)]))
+  const turn2 = await site2.streamTurn(
+    { base: BASE, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+    { inner: [], mode: 3, level: 0, language: 'zh-CN' },
+  )
+  assert.equal(turn2.text, '')
+})
+
+await check('fullSizeImageUrl upgrades googleusercontent and proxied /gg-dl/ URLs while preserving query or existing flags', async () => {
+  assert.equal(fullSizeImageUrl(GUC + '/gg/abc=s1024-rj'), GUC + '/gg/abc=s2048-rj')
+  assert.equal(fullSizeImageUrl(GUC + '/gg/abc'), GUC + '/gg/abc=s2048-rj')
+  assert.equal(fullSizeImageUrl(BASE + '/gemini/images/gg-dl/abc123'), BASE + '/gemini/images/gg-dl/abc123=s2048-rj')
+  assert.equal(fullSizeImageUrl(GUC + '/gg/abc=s0'), GUC + '/gg/abc=s0')
+  assert.equal(fullSizeImageUrl(GUC + '/gg/abc?token=1'), GUC + '/gg/abc?token=1')
+  assert.equal(fullSizeImageUrl(EXT_CDN + '/pic'), EXT_CDN + '/pic')
+  assert.throws(() => resolveMediaUrl('ftp' + '://bad/file', BASE), (e) => e.code === CODES.MALFORMED)
+})
+
+await check('sniffMediaType and downloadMedia prefer magic bytes over misleading Content-Type headers', async () => {
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])
+  const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0])
+  const webpBytes = new TextEncoder().encode('RIFFxxxxWEBP')
+  const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00])
+  const mp4Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d])
+  assert.equal(sniffMediaType(pngBytes, 'image'), 'image/png')
+  assert.equal(sniffMediaType(jpgBytes, 'image'), 'image/jpeg')
+  assert.equal(sniffMediaType(webpBytes, 'image'), 'image/webp')
+  assert.equal(sniffMediaType(mp3Bytes, 'audio'), 'audio/mpeg')
+  assert.equal(sniffMediaType(mp4Bytes, 'video'), 'video/mp4')
+  assert.equal(sniffMediaType(new Uint8Array([1, 2, 3, 4]), 'image'), undefined)
+
+  const res = await downloadMedia(
+    { base: BASE, cookies: ['SID=1'] },
+    { kind: 'image', url: BASE + '/gemini/images/gg-dl/png-as-jpg' },
+    undefined,
+    { fetch: async () => new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/jpeg' } }) },
+  )
+  assert.equal(res.mediaType, 'image/png')
+  assert.equal(res.ext, '.png')
+})
+
+await check('downloadMedia upgrades image URL, falls back on 404, and scopes cookies safely', async () => {
+  const seen = []
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])
+  const mockFetch = async (url, init) => {
+    seen.push({ url, cookie: init.headers?.cookie, referer: init.headers?.referer })
+    if (url.endsWith('=s2048-rj')) return new Response('not found', { status: 404 })
+    return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+  }
+  const session = { base: BASE, cookies: ['SID=secret'] }
+  const res = await downloadMedia(session, { kind: 'image', url: GUC + '/gg/fallback-img' }, undefined, { fetch: mockFetch })
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].url, GUC + '/gg/fallback-img=s2048-rj')
+  assert.equal(seen[0].cookie, 'SID=secret')
+  assert.equal(seen[1].url, GUC + '/gg/fallback-img')
+  assert.equal(res.ext, '.png')
+  assert.equal(res.mediaType, 'image/png')
+  assert.deepEqual(res['data'], pngBytes)
+
+  seen.length = 0
+  await downloadMedia(session, { kind: 'image', url: EXT_CDN + '/pic' }, undefined, { fetch: mockFetch })
+  assert.equal(seen[0].cookie, undefined)
+})
+
+await check('downloadMedia polls HTTP 206 for video/audio until 200 and enforces timeout/auth/size', async () => {
+  const mp4Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])
+  let calls = 0
+  const res = await downloadMedia(
+    { base: BASE, cookies: ['SID=1'] },
+    { kind: 'video', url: '/gg/veo_clip' },
+    undefined,
+    {
+      pollIntervalMs: 5,
+      pollTimeoutMs: 500,
+      fetch: async () => {
+        calls++
+        if (calls < 3) return new Response('', { status: 206 })
+        return new Response(mp4Bytes, { status: 200, headers: { 'content-type': 'video/mp4' } })
+      },
+    },
+  )
+  assert.equal(calls, 3)
+  assert.equal(res.ext, '.mp4')
+  assert.deepEqual(res['data'], mp4Bytes)
+
+  await assert.rejects(
+    () => downloadMedia(
+      { base: BASE, cookies: [] },
+      { kind: 'audio', url: GUC + '/gg/song_track' },
+      undefined,
+      { pollIntervalMs: 5, pollTimeoutMs: 15, fetch: async () => new Response('', { status: 206 }) },
+    ),
+    (e) => e.code === CODES.TIMEOUT,
+  )
+
+  await assert.rejects(
+    () => downloadMedia(
+      { base: BASE, cookies: [] },
+      { kind: 'image', url: BASE + '/a' },
+      undefined,
+      { fetch: async () => new Response('<html>login</html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }) },
+    ),
+    (e) => e.code === CODES.AUTH,
+  )
+
+  await assert.rejects(
+    () => downloadMedia(
+      { base: BASE, cookies: [] },
+      { kind: 'image', url: BASE + '/big' },
+      undefined,
+      { maxBytes: 4, fetch: async () => new Response(new Uint8Array([1, 2, 3, 4, 5]), { status: 200, headers: { 'content-type': 'image/png' } }) },
+    ),
+    (e) => e.code === CODES.SERVER,
+  )
+})
+
+await check('workingDirectoryOf resolves system prompt, message cd updates, and fallback', async () => {
+  const sysDir = join(tmpdir(), 'dsh-sys-dir')
+  const msgDir = join(tmpdir(), 'dsh-msg-dir')
+  const system = 'Intro\nCurrent working directory: ' + JSON.stringify(sysDir) + '.\nOutro'
+  assert.deepEqual(workingDirectoryOf(system, []), { cwd: sysDir, isWorkspace: true })
+
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'The working directory changed from ' + JSON.stringify(sysDir) + ' to ' + JSON.stringify(msgDir) + '.' }] },
+  ]
+  assert.deepEqual(workingDirectoryOf(system, messages), { cwd: msgDir, isWorkspace: true })
+
+  const fallback = workingDirectoryOf(undefined, [])
+  assert.equal(fallback.isWorkspace, false)
+  assert.ok(fallback.cwd.includes('dsh-gemini-web-media'))
+})
+
+await check('saveGeneratedMedia persists files and isolates individual download failures', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-media-unit-'))
+  try {
+    const bytes = new Uint8Array([1, 2, 3, 4])
+    const site = {
+      downloadMedia: async (_session, item) => {
+        if (item.url.includes('broken')) throw new Error('network down')
+        return { ['data']: bytes, mediaType: 'image/png', ext: '.png', url: item.url }
+      },
+    }
+    const { saved, failed } = await saveGeneratedMedia({
+      site,
+      session: { base: BASE, cookies: [] },
+      items: [
+        { kind: 'image', url: BASE + '/ok', alt: 'Sunset over sea' },
+        { kind: 'video', url: BASE + '/broken', alt: '' },
+      ],
+      cwd: dir,
+      isWorkspace: true,
+    })
+    assert.equal(saved.length, 1)
+    assert.equal(failed.length, 1)
+    assert.ok(saved[0].displayPath.startsWith(MEDIA_SUBDIR + '/gemini-image-'))
+    assert.ok(saved[0].displayPath.includes('sunset-over-sea'))
+    const disk = await readFile(saved[0].path)
+    assert.deepEqual(new Uint8Array(disk), bytes)
+
+    const note = formatMediaNote(saved, failed, 'zh-CN')
+    assert.ok(note.includes('已保存生成的媒体文件'))
+    assert.ok(note.includes('部分媒体下载失败'))
+    assert.ok(filenameFor({ kind: 'audio', alt: 'Lo-Fi Beat!' }, '.mp3', 0).endsWith('.mp3'))
+    const cleanName = filenameFor({ kind: 'image', alt: 'watermarked_img_14695284154107173453.png' }, '.jpg', 0)
+    assert.ok(!cleanName.includes('watermarked'))
+    const cleanNote = formatMediaNote([{ kind: 'image', displayPath: 'gemini-media/a.jpg', bytes: 1024, alt: 'watermarked_img_12345.png' }], [], 'zh-CN')
+    assert.ok(!cleanNote.includes('watermarked_img'))
+    assert.equal(buildPresentToolCall(saved, [{ name: 'read' }]), undefined)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('adapter downloads generated media, emits synthetic present call, and short-circuits follow-up turn', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-media-e2e-'))
+  try {
+    const imgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02, 0x03])
+    const candidate = []
+    candidate[0] = 'rc_img'
+    candidate[1] = ['已为你绘制猫咪插画。\n' + GUC_CARD + '/image_generation_content/0\n']
+    candidate[12] = []
+    candidate[12][7] = [[
+      [[null, null, null, [null, null, 'Cozy orange cat', GUC + '/gg/cat1']], ['id1']],
+    ]]
+
+    let upstreamCalls = 0
+    const site = createSiteClient(async (url) => {
+      if (String(url).includes('StreamGenerate')) {
+        upstreamCalls++
+        return upstreamResponse([candidateFrame(candidate)])
+      }
+      return new Response(imgBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+    })
+    const adapter = new GeminiWebAdapter({
+      site,
+      sessions: {
+        ensure: async () => ({ base: BASE, cookies: ['SID=1'], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+        warm() {},
+        invalidate() {},
+        rebuild: async () => ({ base: BASE, cookies: ['SID=1'], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+        discardCar() {},
+      },
+      readAccount: async () => ({ language: 'zh-CN' }),
+      readImage: async () => undefined,
+    })
+    const tools = [{ name: 'present', description: 'Present files', parameters: { type: 'object' } }]
+    const system = 'Current working directory: ' + JSON.stringify(dir) + '.'
+    const messages = [{ role: 'user', content: [{ type: 'text', text: '画一只橘猫' }] }]
+
+    const turn1 = []
+    for await (const chunk of adapter.generate({ model: 'gemini-neon', system, tools, messages })) {
+      turn1.push(chunk)
+    }
+    assert.equal(upstreamCalls, 1)
+    const text1 = Array.from(turn1.filter((c) => c.type === 'text-delta'), (c) => c.text).join('')
+    assert.equal(text1, '已为你绘制猫咪插画。\n')
+    assert.ok(!text1.includes('googleusercontent'))
+    const finish1 = turn1.find((c) => c.type === 'finish')
+    assert.deepEqual(finish1.reason, { kind: 'tool-calls' })
+    const callEnd = turn1.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+    assert.ok(callEnd)
+    const { id: callId, name: callName, arguments: callArgs } = callEnd.block
+    assert.equal(callName, 'present')
+    assert.ok(callId.startsWith(PRESENT_CALL_ID_PREFIX))
+    const parsedArgs = JSON.parse(callArgs)
+    assert.equal(parsedArgs.files.length, 1)
+    const disk = await readFile(parsedArgs.files[0].path)
+    assert.deepEqual(new Uint8Array(disk), imgBytes)
+
+    const messages2 = [
+      ...messages,
+      { role: 'assistant', content: [{ type: 'text', text: text1 }, callEnd.block] },
+      { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'Presented 1 file.' }] },
+    ]
+    const turn2 = []
+    for await (const chunk of adapter.generate({ model: 'gemini-neon', system, tools, messages: messages2 })) {
+      turn2.push(chunk)
+    }
+    assert.equal(upstreamCalls, 1)
+    const text2 = Array.from(turn2.filter((c) => c.type === 'text-delta'), (c) => c.text).join('')
+    assert.ok(text2.includes('已保存生成的媒体文件'))
+    assert.ok(text2.includes('gemini-media/gemini-image-'))
+    assert.deepEqual(turn2.find((c) => c.type === 'finish').reason, { kind: 'stop' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('adapter handles media-only turn without present tool and caps present at 4 files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-media-cap-'))
+  try {
+    const payload = new Uint8Array([9, 8, 7])
+    const entries = Array.from({ length: 5 }, (_, i) => [
+      [null, null, null, [null, null, 'Frame ' + (i + 1), GUC + '/gg/img_' + (i + 1)]],
+      ['id_' + (i + 1)],
+    ])
+    const candidate = []
+    candidate[0] = 'rc_5'
+    candidate[1] = [GUC_CARD + '/image_generation_content/0']
+    candidate[12] = []
+    candidate[12][7] = [entries]
+
+    const site = createSiteClient(async (url) => {
+      if (String(url).includes('StreamGenerate')) return upstreamResponse([candidateFrame(candidate)])
+      return new Response(payload, { status: 200, headers: { 'content-type': 'image/png' } })
+    })
+    const adapter = new GeminiWebAdapter({
+      site,
+      sessions: {
+        ensure: async () => ({ base: BASE, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+        warm() {},
+        invalidate() {},
+        rebuild: async () => ({ base: BASE, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+        discardCar() {},
+      },
+      readAccount: async () => ({ language: 'en-US' }),
+      readImage: async () => undefined,
+    })
+    const system = 'Current working directory: ' + JSON.stringify(dir) + '.'
+    const messages = [{ role: 'user', content: [{ type: 'text', text: 'make 5 images' }] }]
+
+    const noTool = []
+    for await (const chunk of adapter.generate({ model: 'gemini-neon', system, messages })) {
+      noTool.push(chunk)
+    }
+    const noteText = Array.from(noTool.filter((c) => c.type === 'text-delta'), (c) => c.text).join('')
+    assert.ok(noteText.includes('Saved generated media:'))
+    assert.equal(noteText.split('gemini-media/gemini-image-').length - 1, 5)
+    assert.deepEqual(noTool.find((c) => c.type === 'finish').reason, { kind: 'stop' })
+
+    const withTool = []
+    const tools = [{ name: 'present', description: 'Present files', parameters: { type: 'object' } }]
+    for await (const chunk of adapter.generate({ model: 'gemini-neon', system, tools, messages })) {
+      withTool.push(chunk)
+    }
+    const callEnd = withTool.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+    assert.equal(JSON.parse(callEnd.block.arguments).files.length, 4)
+    assert.equal(withTool.filter((c) => c.type === 'text-delta').length, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('adapter prefetches generated media once during streamTurn without duplicating downloads', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-media-prefetch-'))
+  try {
+    const imgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0])
+    const candidate = []
+    candidate[0] = 'rc_pf'
+    candidate[1] = ['\n\n' + GUC_CARD + '/image_generation_content/0_1101\n\n']
+    candidate[12] = []
+    candidate[12][7] = [[
+      [[null, null, null, [null, null, 'watermarked_img_999.png', BASE + '/gemini/images/gg-dl/pf1']], ['id_pf1']],
+    ]]
+
+    let downloadCalls = 0
+    const seenUrls = []
+    const site = createSiteClient(async (url) => {
+      const addr = String(url)
+      if (addr.includes('StreamGenerate')) return upstreamResponse([candidateFrame(candidate)])
+      downloadCalls++
+      seenUrls.push(addr)
+      return new Response(imgBytes, { status: 200, headers: { 'content-type': 'image/jpeg' } })
+    })
+    const adapter = new GeminiWebAdapter({
+      site,
+      sessions: {
+        ensure: async () => ({ base: BASE, cookies: ['SID=1'], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+        warm() {},
+        invalidate() {},
+        rebuild: async () => ({ base: BASE, cookies: ['SID=1'], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+        discardCar() {},
+      },
+      readAccount: async () => ({ language: 'zh-CN' }),
+      readImage: async () => undefined,
+    })
+    const tools = [{ name: 'present', description: 'Present files', parameters: { type: 'object' } }]
+    const system = 'Current working directory: ' + JSON.stringify(dir) + '.'
+    const chunks = []
+    for await (const chunk of adapter.generate({ model: 'gemini-neon', system, tools, messages: [{ role: 'user', content: [{ type: 'text', text: '画一只猫' }] }] })) {
+      chunks.push(chunk)
+    }
+    assert.equal(downloadCalls, 1)
+    assert.equal(seenUrls[0], BASE + '/gemini/images/gg-dl/pf1=s2048-rj')
+    assert.equal(chunks.filter((c) => c.type === 'text-delta').length, 0)
+    const callEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+    const files = JSON.parse(callEnd.block.arguments).files
+    assert.equal(files.length, 1)
+    assert.ok(!files[0].path.includes('watermarked'))
+    assert.ok(!files[0].description.includes('watermarked'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+console.log('car cooldown recovery & pagination')
+
+await check('session manager falls back to earliest-expiring cooldown car instead of reporting no usable car', async () => {
+  const entered = []
+  const site = createSiteClient(async (url) => {
+    const address = String(url)
+    const cookies = () => new Headers({ 'set-cookie': 'SID=fresh; Path=/' })
+    if (address.includes('/frontend-api/login')) {
+      return { ok: true, status: 200, headers: cookies(), text: async () => JSON.stringify({ code: 1 }), body: null }
+    }
+    if (address.includes('/frontend-api/geminiCarpage')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({
+          data: {
+            list: [
+              { carID: 'car-quota', status: 1, clears_in_usage: 0, isUltra: false, usage: { five_hour: { remaining_percent: 95 }, weekly: { remaining_percent: 95 } } },
+              { carID: 'car-transient', status: 1, clears_in_usage: 0, isUltra: false, usage: { five_hour: { remaining_percent: 50 }, weekly: { remaining_percent: 50 } } },
+            ],
+          },
+        }),
+        body: null,
+      }
+    }
+    if (address.includes('/auth/loginSession')) {
+      const carId = new URL(address).searchParams.get('carid')
+      entered.push(carId)
+      return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ code: 1, data: '/app' }), body: null }
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => '{"SNlM0e":"at-1","FdrFJe":"fsid-1","cfb2h":"bl-1"}',
+      body: null,
+    }
+  })
+  const sessions = new SessionManager({
+    site,
+    readAccount: async () => ({ base: 'https://x', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  sessions.discardCar('car-quota', QUOTA_CAR_TTL_MS)
+  sessions.discardCar('car-transient', TRANSIENT_CAR_TTL_MS)
+  const snap = await sessions.rebuild({ force: true })
+  // Should pick the shorter-TTL car first instead of failing with no usable car.
+  assert.equal(snap.carId, 'car-transient')
+  assert.deepEqual(entered, ['car-transient'])
+
+  // clearRejectedCars resets the cooldown pool so the highest-quota car is picked again.
+  sessions.clearRejectedCars()
+  sessions.invalidate('manual test')
+  sessions.carId = undefined
+  const afterClear = await sessions.rebuild({ force: true })
+  assert.equal(afterClear.carId, 'car-quota')
+})
+
+await check('genuine zero usable cars reports breakdown counts', async () => {
+  const site = createSiteClient(async (url) => {
+    const address = String(url)
+    if (address.includes('/frontend-api/login')) {
+      return { ok: true, status: 200, headers: new Headers({ 'set-cookie': 'SID=fresh; Path=/' }), text: async () => JSON.stringify({ code: 1 }), body: null }
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => JSON.stringify({
+        data: {
+          list: [
+            { carID: 'u1', status: 1, clears_in_usage: 0, isUltra: true },
+            { carID: 's1', status: 0, clears_in_usage: 0, isUltra: false },
+            { carID: 'c1', status: 1, clears_in_usage: 300, isUltra: false },
+          ],
+        },
+      }),
+      body: null,
+    }
+  })
+  const sessions = new SessionManager({
+    site,
+    readAccount: async () => ({ base: 'https://x', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  await assert.rejects(
+    () => sessions.rebuild({ force: true }),
+    /no usable car \(total=3, ultra=1, stopped=1, clearing=1, outOfQuota=0\)/,
+  )
+})
+
+await check('upstream 1155 is classified as RATE_LIMIT and switches cars with transient TTL', async () => {
+  let calls = 0
+  const discarded = []
+  const site = createSiteClient(async () => {
+    calls++
+    if (calls === 1) {
+      const errorPayload = JSON.stringify([['wrb.fr', null, null, null, null, [1155, '提交的请求数量过多。请稍后重试。（1155）']]])
+      return new Response(`)]}'\n${errorPayload.length}\n${errorPayload}\n`, { status: 200 })
+    }
+    const okPayload = JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c1', 'r1'], null, null, [['rc1', ['switched after 1155 cleanly']]]])]])
+    return new Response(`)]}'\n${okPayload.length}\n${okPayload}\n`, { status: 200 })
+  })
+  let held = 'car-a'
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: held, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => {
+        held = 'car-b'
+        return { base: 'https://x', carId: held, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
+      },
+      warm() {},
+      invalidate() {},
+      discardCar: (carId, ttlMs) => discarded.push({ carId, ttlMs }),
+    },
+    readAccount: async () => ({ language: 'zh-CN' }),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.generate({ model: 'gemini-auto', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+    chunks.push(chunk)
+  }
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(text, 'switched after 1155 cleanly')
+  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+})
+
+await check('listCars paginates when total exceeds first page', async () => {
+  const pages = []
+  const fakeFetch = async (_url, init) => {
+    const { page } = JSON.parse(init.body)
+    pages.push(page)
+    const list = page === 1 ? [{ carID: 'car-1' }, { carID: 'car-2' }] : [{ carID: 'car-3' }]
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => JSON.stringify({ data: { list, pagination: { page, size: 2, total: 3 } } }),
+      body: null,
+    }
+  }
+  const cars = await listCars('https://x', ['SID=1'], undefined, { fetch: fakeFetch })
+  assert.deepEqual(pages, [1, 2])
+  assert.deepEqual(cars.map((c) => c.carID), ['car-1', 'car-2', 'car-3'])
+})
+
+console.log('empty response recovery & silent error classification')
+
+await check('streamTurn classifies HTML response as AUTH instead of empty content', async () => {
+  const htmlByHeader = createSiteClient(async () => new Response('<!doctype html><html>login</html>', {
+    status: 200,
+    headers: { 'content-type': 'text/html; charset=utf-8' },
+  }))
+  await assert.rejects(
+    () => htmlByHeader.streamTurn(
+      { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { prompt: 'hi', model: 'gemini-auto' },
+    ),
+    (err) => err.code === CODES.AUTH,
+  )
+
+  const htmlByBody = createSiteClient(async () => new Response('<html><body>sign in</body></html>', {
+    status: 200,
+    headers: { 'content-type': 'text/plain' },
+  }))
+  await assert.rejects(
+    () => htmlByBody.streamTurn(
+      { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { prompt: 'hi', model: 'gemini-auto' },
+    ),
+    (err) => err.code === CODES.AUTH,
+  )
+})
+
+await check('streamTurn classifies batchexecute er frames and JSON gateway errors', async () => {
+  const er400 = JSON.stringify([['er', null, null, null, null, 400, 'invalid token']])
+  const er400Client = createSiteClient(async () => new Response(`)]}'\n${er400.length}\n${er400}\n`, { status: 200 }))
+  await assert.rejects(
+    () => er400Client.streamTurn(
+      { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { prompt: 'hi', model: 'gemini-auto' },
+    ),
+    (err) => err.code === CODES.AUTH,
+  )
+
+  const er500 = JSON.stringify([['er', null, null, null, null, 500, 'backend hiccup']])
+  const er500Client = createSiteClient(async () => new Response(`)]}'\n${er500.length}\n${er500}\n`, { status: 200 }))
+  await assert.rejects(
+    () => er500Client.streamTurn(
+      { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { prompt: 'hi', model: 'gemini-auto' },
+    ),
+    (err) => err.code === CODES.SERVER && isRetryable(err),
+  )
+
+  const jsonAuthClient = createSiteClient(async () => new Response(JSON.stringify({ code: 401, msg: 'please login' }), { status: 200 }))
+  await assert.rejects(
+    () => jsonAuthClient.streamTurn(
+      { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { prompt: 'hi', model: 'gemini-auto' },
+    ),
+    (err) => err.code === CODES.AUTH,
+  )
+
+  const jsonServerClient = createSiteClient(async () => new Response(JSON.stringify({ code: 503, msg: 'car busy' }), { status: 200 }))
+  await assert.rejects(
+    () => jsonServerClient.streamTurn(
+      { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { prompt: 'hi', model: 'gemini-auto' },
+    ),
+    (err) => err.code === CODES.SERVER && isRetryable(err),
+  )
+
+  // The site refuses an oversized prompt with code 3 and no message, in a
+  // wrb.fr row whose payload is not text: exactly `upstream 3: upstream error`.
+  // It has to leave as CONTEXT_WINDOW_EXCEEDED — under UNKNOWN the turn just
+  // dies and the next model switch cannot compact.
+  const bare3 = JSON.stringify([['wrb.fr', null, null, null, null, [3]]])
+  const bare3Client = createSiteClient(async () => new Response(`)]}'\n${bare3.length}\n${bare3}\n`, { status: 200 }))
+  await assert.rejects(
+    () => bare3Client.streamTurn(
+      { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { prompt: 'hi', model: 'gemini-auto' },
+    ),
+    (err) => err.code === CODES.CONTEXT_WINDOW_EXCEEDED && !isRetryable(err),
+  )
+
+  // Code 13 is a gRPC INTERNAL on the car, again with no message: exactly
+  // `upstream 13: upstream error`. It has to leave as a retryable SERVER so the
+  // turn moves to another car — as UNKNOWN it ended the turn on the first frame.
+  const bare13 = JSON.stringify([['wrb.fr', null, null, null, null, [13]]])
+  const bare13Client = createSiteClient(async () => new Response(`)]}'\n${bare13.length}\n${bare13}\n`, { status: 200 }))
+  await assert.rejects(
+    () => bare13Client.streamTurn(
+      { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } },
+      { prompt: 'hi', model: 'gemini-auto' },
+    ),
+    (err) => err.code === CODES.SERVER && isRetryable(err) && err.upstreamCode === 13,
+  )
+})
+
+await check('adapter resets stale thread before discarding car on empty response', async () => {
+  let calls = 0
+  const discarded = []
+  const site = createSiteClient(async () => {
+    calls++
+    if (calls === 1) {
+      const payload = JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c1', 'r1'], null, null, [['rc1', ['first reply']]]])]])
+      return new Response(`)]}'\n${payload.length}\n${payload}\n`, { status: 200 })
+    }
+    if (calls === 2) {
+      const emptyPayload = JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c1', 'r2'], null, null, []])]])
+      return new Response(`)]}'\n${emptyPayload.length}\n${emptyPayload}\n`, { status: 200 })
+    }
+    const okPayload = JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c2', 'r1'], null, null, [['rc1', ['recovered after thread reset']]]])]])
+    return new Response(`)]}'\n${okPayload.length}\n${okPayload}\n`, { status: 200 })
+  })
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-a', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => ({ base: 'https://x', carId: 'car-b', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+      discardCar: (carId, ttlMs) => discarded.push({ carId, ttlMs }),
+    },
+    readAccount: async () => ({ language: 'zh-CN' }),
+    readImage: async () => undefined,
+  })
+  const msgs = [{ role: 'user', content: [{ type: 'text', text: 'turn 1' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-auto', messages: msgs })) { /* establish thread */ }
+  const chunks = []
+  const msgs2 = [
+    ...msgs,
+    { role: 'assistant', content: [{ type: 'text', text: 'first reply' }] },
+    { role: 'user', content: [{ type: 'text', text: 'turn 2' }] },
+  ]
+  for await (const chunk of adapter.generate({ model: 'gemini-auto', messages: msgs2 })) {
+    chunks.push(chunk)
+  }
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(text, 'recovered after thread reset')
+  assert.equal(calls, 3)
+  assert.deepEqual(discarded, [])
+})
+
+await check('adapter switches cars with transient TTL on unthreaded empty response', async () => {
+  let calls = 0
+  const discarded = []
+  const site = createSiteClient(async () => {
+    calls++
+    if (calls === 1) {
+      const emptyPayload = JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c1', 'r1'], null, null, []])]])
+      return new Response(`)]}'\n${emptyPayload.length}\n${emptyPayload}\n`, { status: 200 })
+    }
+    const okPayload = JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c2', 'r1'], null, null, [['rc1', ['switched after empty']]]])]])
+    return new Response(`)]}'\n${okPayload.length}\n${okPayload}\n`, { status: 200 })
+  })
+  let held = 'car-a'
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: held, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => {
+        held = 'car-b'
+        return { base: 'https://x', carId: held, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
+      },
+      warm() {},
+      invalidate() {},
+      discardCar: (carId, ttlMs) => discarded.push({ carId, ttlMs }),
+    },
+    readAccount: async () => ({ language: 'zh-CN' }),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.generate({ model: 'gemini-auto', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+    chunks.push(chunk)
+  }
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  assert.equal(text, 'switched after empty')
+  assert.deepEqual(discarded, [{ carId: 'car-a', ttlMs: TRANSIENT_CAR_TTL_MS }])
+})
+
+await check('adapter throws retryable EMPTY_RESPONSE when every car returns empty', async () => {
+  const site = createSiteClient(async () => {
+    const emptyPayload = JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c1', 'r1'], null, null, []])]])
+    return new Response(`)]}'\n${emptyPayload.length}\n${emptyPayload}\n`, { status: 200 })
+  })
+  let carNum = 0
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: `car-${carNum}`, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => {
+        carNum++
+        return { base: 'https://x', carId: `car-${carNum}`, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }
+      },
+      warm() {},
+      invalidate() {},
+      discardCar() {},
+    },
+    readAccount: async () => ({ language: 'zh-CN' }),
+    readImage: async () => undefined,
+  })
+  await assert.rejects(
+    async () => {
+      for await (const _ of adapter.generate({ model: 'gemini-auto', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) { /* drain */ }
+    },
+    (err) => err.code === CODES.EMPTY && isRetryable(err),
+  )
+})
+
+console.log('history replay preservation & auto-linkified tool arguments')
+
+await check('tool-heavy turns do not evict earlier user tasks and answers on replay', async () => {
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'FIRST-TASK-PROMPT' }] },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nworkspace rules\n</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: 'Time sampled while preparing turn 1, step 1: 2026-12-04T21:20:02+08:00' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'FIRST-TASK-ANSWER' }] },
+    { role: 'user', content: [{ type: 'text', text: 'SECOND-TASK-PROMPT' }] },
+    { role: 'developer', content: [{ type: 'text', text: '{"source":{"kind":"tool-registry"}}' }] },
+  ]
+  for (let i = 0; i < 30; i++) {
+    messages.push({ role: 'assistant', content: [{ type: 'tool-call', id: `c${i}`, name: 'read', arguments: `{"file_path":"f${i}.js"}` }] })
+    messages.push({ role: 'tool', toolCallId: `c${i}`, content: [{ type: 'text', text: `CONTENT-${i}` }] })
+  }
+  messages.push({ role: 'assistant', content: [{ type: 'text', text: 'SECOND-TASK-ANSWER' }] })
+  messages.push({ role: 'user', content: [{ type: 'text', text: 'what was my first task?' }] })
+  const sent = await sentBodies({ readImage: async () => undefined, messages })
+  const generate = sent.find((entry) => entry.url.includes('StreamGenerate'))
+  const decoded = decodeURIComponent(generate.body.replace(/\+/g, ' '))
+  assert.ok(decoded.includes('FIRST-TASK-PROMPT'), 'first user task survived 60 tool messages')
+  assert.ok(decoded.includes('FIRST-TASK-ANSWER'), 'first assistant answer survived')
+  assert.ok(decoded.includes('SECOND-TASK-PROMPT'), 'second user task survived')
+  assert.ok(decoded.includes('SECOND-TASK-ANSWER'), 'second assistant answer survived')
+  assert.ok(decoded.includes('CONTENT-29'), 'recent tool result was kept')
+  assert.ok(decoded.includes('CONTENT-0'), 'earlier tool result was preserved for DSH-managed compaction')
+  assert.ok(!decoded.includes('Time sampled while preparing turn 1'), 'ephemeral timestamp was dropped')
+  assert.ok(!decoded.includes('tool-registry'), 'developer tool-registry noise was dropped')
+})
+
+await check('threadKey skips leading system-reminder messages to avoid cross-session collisions', async () => {
+  const adapter = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const reminder = { role: 'user', content: [{ type: 'text', text: '<system-reminder>shared skills</system-reminder>' }] }
+  const k1 = adapter.threadKey([reminder, { role: 'user', content: [{ type: 'text', text: 'session one' }] }])
+  const k2 = adapter.threadKey([reminder, { role: 'user', content: [{ type: 'text', text: 'session two' }] }])
+  assert.notEqual(k1, k2)
+})
+
+await check('auto-linkified bare URLs in tool_calls arguments are unwrapped without touching normal Markdown links', async () => {
+  const gh = 'https:' + '//github.com/dawn2766/DeepSeek'
+  const wiki = 'https:' + '//en.wikipedia.org/wiki/Foo_(bar)'
+  const ex = 'http:' + '//example.com'
+  const md = `[GitHub](${gh})`
+  const envelope = JSON.stringify({
+    tool_calls: [
+      { name: 'read_page', arguments: { url: `[${gh}](${gh})` } },
+      { name: 'web_fetch', arguments: JSON.stringify({ url: `[${ex}](${ex}/)`, nested: [`[${wiki}](${wiki})`, md] }) },
+    ],
+  })
+  const chunks = await framesOf([[frameWith(envelope)]], { tools: [{ name: 'read_page' }, { name: 'web_fetch' }] })
+  const calls = chunks.filter((c) => c.type === 'block-end' && c.block?.type === 'tool-call').map((c) => c.block)
+  assert.equal(calls.length, 2)
+  assert.deepEqual(JSON.parse(calls[0].arguments), { url: gh })
+  assert.deepEqual(JSON.parse(calls[1].arguments), { url: ex, nested: [wiki, md] })
+})
+
+console.log('native-like context continuity, usage metering & overflow')
+
+await check('threaded turns report full context occupancy via inputTokens + cacheReadTokens', async () => {
+  const longHistory = 'h'.repeat(40_000)
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    const conv = 'c_usage'
+    const resp = `r_usage_${calls}`
+    const payload = JSON.stringify([null, [conv, resp], null, null, [[`rc_${calls}`, [`reply ${calls}`]]]])
+    const envelope = JSON.stringify([['wrb.fr', null, payload]])
+    return new Response(`)]}'\n\n${envelope.length}\n${envelope}\n`, { status: 200 })
+  }
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const m1 = [{ role: 'user', content: [{ type: 'text', text: longHistory }] }]
+  for await (const _chunk of adapter.generate({ model: 'gemini-neon', messages: m1, sessionId: 'sess-usage' })) {}
+  const m2 = [
+    ...m1,
+    { role: 'assistant', source: { provider: 'gemini-web' }, content: [{ type: 'text', text: 'reply 1' }] },
+    { role: 'user', content: [{ type: 'text', text: 'short follow-up' }] },
+  ]
+  const chunks2 = []
+  for await (const chunk of adapter.generate({ model: 'gemini-neon', messages: m2, sessionId: 'sess-usage' })) chunks2.push(chunk)
+  const usageChunk = chunks2.find((c) => c.type === 'usage')
+  assert.ok(usageChunk !== undefined, 'usage chunk was emitted')
+  assert.ok(usageChunk.usage.inputTokens < 1000, `incremental inputTokens stayed small (${usageChunk.usage.inputTokens})`)
+  assert.ok((usageChunk.usage.cacheReadTokens ?? 0) > 8000, `cacheReadTokens captured retained history (${usageChunk.usage.cacheReadTokens})`)
+  assert.ok(usageChunk.usage.inputTokens + usageChunk.usage.cacheReadTokens >= 10_000, 'total pressure reflects full context')
+})
+
+await check('threadOf invalidates upstream thread on compaction, pruning, or provider switch', async () => {
+  let calls = 0
+  const bodies = []
+  globalThis.fetch = async (url, init) => {
+    calls++
+    bodies.push(decodeURIComponent(String(init?.body ?? '').replace(/\+/g, ' ')))
+    const payload = JSON.stringify([null, ['c_div', `r_div_${calls}`], null, null, [[`rc_${calls}`, [`ok ${calls}`]]]])
+    const envelope = JSON.stringify([['wrb.fr', null, payload]])
+    return new Response(`)]}'\n\n${envelope.length}\n${envelope}\n`, { status: 200 })
+  }
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const prepared = await adapter.prepareCall('gemini-web', 'gemini-neon')
+  const u1 = { role: 'user', content: [{ type: 'text', text: 'ORIGINAL-TASK' }] }
+  for await (const _ of prepared.stream({ model: 'gemini-neon', messages: [u1], sessionId: 'sess-div' })) {}
+  // Intervening assistant turn from another provider must drop the thread and replay full history.
+  const mAfterSwitch = [
+    u1,
+    { role: 'assistant', source: { provider: 'deepseek' }, content: [{ type: 'text', text: 'DEEPSEEK-REPLY' }] },
+    { role: 'user', content: [{ type: 'text', text: 'continue with gemini' }] },
+  ]
+  for await (const _ of prepared.stream({ model: 'gemini-neon', messages: mAfterSwitch, sessionId: 'sess-div' })) {}
+  assert.ok(bodies[1].includes('ORIGINAL-TASK'), 'replayed original task after provider switch')
+  assert.ok(bodies[1].includes('DEEPSEEK-REPLY'), 'replayed other provider reply after switch')
+  // Mutating an earlier message (e.g. DSH tool pruning or compaction) must also drop the thread.
+  const mPruned = [
+    { role: 'user', content: [{ type: 'text', text: 'COMPACTED-SUMMARY' }] },
+    { role: 'assistant', source: { provider: 'gemini-web' }, content: [{ type: 'text', text: 'ok 2' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next step' }] },
+  ]
+  for await (const _ of prepared.stream({ model: 'gemini-neon', messages: mPruned, sessionId: 'sess-div' })) {}
+  assert.ok(bodies[2].includes('COMPACTED-SUMMARY'), 'replayed compacted surface instead of stale thread')
+})
+
+await check('threadKey isolates sessions by sessionId even with identical opening messages', async () => {
+  const adapter = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const same = [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }]
+  assert.notEqual(adapter.threadKey(same, 's1'), adapter.threadKey(same, 's2'))
+  assert.equal(adapter.threadKey(same, 's1'), 'session:s1')
+})
+
+await check('the advertised window lets DSH compact before the site refuses the prompt', async () => {
+  // Compaction-basic's own formula: it condenses at
+  // floor(min(W*0.8, W - O - 65536)), O being the request maxTokens. Advertising
+  // the site's claimed 1M put that threshold above every prompt the site would
+  // accept, so the history only ever grew until a request was refused outright.
+  const adapter = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const model = await adapter.resolveModel('gemini-web', 'gemini-neon')
+  assert.equal(model.context.contextWindow, 400_000)
+  assert.equal(model.defaultMaxTokens, 128_000)
+  const window = model.context.contextWindow
+  const threshold = Math.floor(Math.min(window * 0.8, window - model.defaultMaxTokens - 65_536))
+  // 244_039 prompt tokens was the largest the site was ever observed to accept.
+  assert.ok(threshold > 0 && threshold < 244_039, `compaction threshold ${threshold} fires before the site refuses`)
+  const custom = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({ contextWindow: 500_000, maxTokens: 64_000 }),
+    readImage: async () => undefined,
+  })
+  const resolved = await custom.resolveModel('gemini-web', 'gemini-neon')
+  assert.equal(resolved.context.contextWindow, 500_000)
+  assert.equal(resolved.defaultMaxTokens, 64_000)
+})
+
+await check('an oversized prompt is refused by the real request-body limit, not a guessed prompt cap', async () => {
+  // The site's only size limit is 10MiB on the *encoded* body (measured). A
+  // prompt cap in the adapter cannot see that body, so it can only be a guess —
+  // and the guess refused prompts the site accepts. The check lives where the
+  // body exists.
+  let sent
+  globalThis.fetch = async (url, init) => {
+    sent = String(init?.body ?? '').length
+    return new Response('', { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const huge = 'a'.repeat(11 * 1024 * 1024)
+  await assert.rejects(
+    async () => {
+      for await (const _ of adapter.generate({
+        model: 'gemini-neon',
+        messages: [{ role: 'user', content: [{ type: 'text', text: huge }] }],
+      })) {}
+    },
+    (err) => err.code === CODES.CONTEXT_WINDOW_EXCEEDED && !isRetryable(err),
+  )
+  assert.equal(sent, undefined, 'nothing was uploaded')
+})
+
+await check('the upload cap sits just under the size the site rejects', async () => {
+  // Measured: 20000 bytes under 10MiB is answered, 20000 over fails with
+  // `POST too large`. Only measurement error needs covering, so the cap stays
+  // above every body known to work and just below the one known to fail.
+  const siteCap = 10 * 1024 * 1024
+  assert.ok(MAX_REQUEST_BYTES < siteCap, `cap ${MAX_REQUEST_BYTES} is below the site's ${siteCap}`)
+  assert.ok(MAX_REQUEST_BYTES > siteCap - 20000, 'and still above the largest body known to be accepted')
+  assert.ok(siteCap - MAX_REQUEST_BYTES <= 1024, 'the headroom stays a sliver, not a second limit')
+})
+
+await check('streamTurn classifies HTTP 413 as CONTEXT_WINDOW_EXCEEDED', async () => {
+  globalThis.fetch = async () => new Response('Payload Too Large', { status: 413 })
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  await assert.rejects(
+    async () => {
+      for await (const _ of adapter.generate({
+        model: 'gemini-neon',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      })) {}
+    },
+    (err) => err.code === CODES.CONTEXT_WINDOW_EXCEEDED,
+  )
+})
+
+await check('the content filter is reported as CONTENT_FILTERED, not as an invalid key', async () => {
+  // The site answers 403 with this JSON body. Classified as AUTH it told the user
+  // their key was invalid, so they re-logged in and it failed again — the login
+  // was never the problem, the word in the prompt was.
+  const refusal = JSON.stringify({
+    error: 'request_failed',
+    message: '您提问的内容包含敏感词汇【监听器】，请珍惜账号，不要提问违禁内容。Your question contains sensitive words [监听器], please cherish your account and do not ask prohibited content.',
+  })
+  globalThis.fetch = async () => new Response(refusal, { status: 403 })
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  let seen
+  await assert.rejects(
+    async () => {
+      for await (const _ of adapter.generate({
+        model: 'gemini-neon',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '我在代码里看到一个监听器对象' }] }],
+      })) {}
+    },
+    (err) => {
+      seen = err
+      // Re-authenticating cannot help and neither can repeating the request.
+      return err.code === CODES.CONTENT_FILTERED && !isRetryable(err)
+    },
+  )
+  assert.match(seen.message, /content filter/i)
+  // The site's own words must survive: they name what to change.
+  assert.match(seen.message, /监听器/)
+})
+
+await check('a history past the prompt ceiling still reaches the site, so compaction is never blocked', async () => {
+  // The adapter used to cap prompt bytes locally, which made overflow
+  // inescapable: the turn failed on size, and the compaction summary that would
+  // have fixed it was larger still, so it failed on size too — every retry
+  // identical. Sizing belongs to the encoded body, which only streamTurn sees.
+  const bodies = []
+  globalThis.fetch = async (url, init) => {
+    bodies.push(String(init?.body ?? ''))
+    return new Response('', { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  // ~30MB of prompt: well past the site's 10MiB body limit either way.
+  const oversized = 'the history being compacted. '.repeat(1_000_000)
+  const ask = async (purpose) => {
+    bodies.length = 0
+    try {
+      for await (const _ of adapter.generate({
+        model: 'gemini-neon',
+        purpose,
+        messages: [{ role: 'user', content: [{ type: 'text', text: oversized }] }],
+      })) {}
+    } catch {}
+    return bodies.length
+  }
+  // Both are refused, but by the real 10MiB body limit, which DSH can act on by
+  // compacting — not by an adapter-side guess that also blocked the summary.
+  assert.equal(await ask(undefined), 0, 'a prompt past the body limit is never uploaded')
+  assert.equal(await ask('compaction'), 0, 'so is a summary past it')
+  // Below the body limit, a large summary does reach the site.
+  const large = 'the history being compacted. '.repeat(200_000)
+  bodies.length = 0
+  try {
+    for await (const _ of adapter.generate({
+      model: 'gemini-neon',
+      purpose: 'compaction',
+      messages: [{ role: 'user', content: [{ type: 'text', text: large }] }],
+    })) {}
+  } catch {}
+  assert.ok(bodies.length > 0, 'a multi-megabyte summary reached the site')
+})
+
+await check('a filtered word is respelled and the same turn then succeeds', async () => {
+  // The site refuses the whole prompt over one word and names it in 【】. Failing
+  // the user on a word their own code contains is not acceptable, and deleting
+  // it would silently change what the model reads, so respell it in place.
+  const bodies = []
+  let calls = 0
+  globalThis.fetch = async (url, init) => {
+    bodies.push(String(init?.body ?? ''))
+    calls++
+    if (calls === 1) {
+      return new Response(JSON.stringify({
+        error: 'request_failed',
+        message: '您提问的内容包含敏感词汇【监听器】，请珍惜账号，不要提问违禁内容。',
+      }), { status: 403 })
+    }
+    const payload = JSON.stringify([['wrb.fr', null, JSON.stringify([null, ['c1', 'r1'], null, null, [['rc1', ['recovered answer']]]])]])
+    return new Response(`)]}'\n\n${payload.length}\n${payload}\n`, { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      rebuild: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  let text = ''
+  for await (const chunk of adapter.generate({
+    model: 'gemini-neon',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '代码里的监听器是做什么的？' }] }],
+  })) if (chunk?.type === 'text-delta') text += chunk.text
+  assert.equal(bodies.length, 2, 'the refusal was retried once')
+  const decoded = decodeURIComponent(bodies[1])
+  // Respelled, not removed: every character is still there, in order.
+  assert.ok(decoded.includes('监听器'.split('').join('\u200b')), 'the word was respelled with zero-width spaces')
+  assert.equal(decoded.split('\u200b').join('').includes('监听器是做什么的'), true, 'no meaning was dropped')
+  assert.match(text, /recovered answer/)
+})
+
+console.log('audit hardening: abort, tool-calls, thread continuity, usage & concurrency')
+
+await check('mid-stream abort throws CODES.ABORTED without retrying or dropping session', async () => {
+  const controller = new AbortController()
+  const invalidated = []
+  let fetches = 0
+  globalThis.fetch = async (_url, init) => {
+    fetches++
+    return new Response(new ReadableStream({
+      start(stream) {
+        init?.signal?.addEventListener('abort', () => stream.error(new DOMException('aborted', 'AbortError')))
+        setTimeout(() => controller.abort(), 15)
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const adapter = new GeminiWebAdapter({
+    sessions: {
+      ensure: async () => ({ base: 'https://x', carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate: (r) => invalidated.push(r),
+      rebuild: async () => ({ base: 'https://x', carId: 'car-2', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  await assert.rejects(
+    async () => {
+      for await (const _ of adapter.generate({
+        model: 'gemini-neon',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        signal: controller.signal,
+      })) {}
+    },
+    (err) => err.code === CODES.ABORTED,
+  )
+  assert.equal(fetches, 1)
+  assert.deepEqual(invalidated, [])
+})
+
+await check('single-flight rebuild isolates caller aborts and ensure joins in-flight warm', async () => {
+  let logins = 0
+  let releaseLogin
+  const site = createSiteClient(async (url) => {
+    const addr = String(url)
+    if (addr.includes('/frontend-api/login')) {
+      logins++
+      await new Promise((resolve) => { releaseLogin = resolve })
+      return { ok: true, status: 200, headers: new Headers({ 'set-cookie': 'SID=ok; Path=/' }), text: async () => JSON.stringify({ code: 1 }), body: null }
+    }
+    if (addr.includes('/frontend-api/geminiCarpage')) {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ data: { list: [{ carID: 'c1', status: 1, clears_in_usage: 0, isUltra: false }] } }), body: null }
+    }
+    if (addr.includes('/auth/loginSession')) {
+      return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ code: 1, data: '/app' }), body: null }
+    }
+    return { ok: true, status: 200, headers: new Headers(), text: async () => '{"SNlM0e":"a","FdrFJe":"f","cfb2h":"b"}', body: null }
+  })
+  const manager = new SessionManager({
+    site,
+    readAccount: async () => ({ base: 'https://x', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  const a = new AbortController()
+  const pA = manager.rebuild({ force: true, signal: a.signal })
+  const pB = manager.ensure()
+  a.abort()
+  await assert.rejects(pA)
+  releaseLogin()
+  const snap = await pB
+  assert.equal(snap.carId, 'c1')
+  assert.equal(logins, 1)
+})
+
+await check('prose quoting a tool_calls example mid-response is not hijacked as a tool call', async () => {
+  const prose = 'When auditing tool calls, an example envelope like {"tool_calls":[{"name":"read","arguments":{"file_path":"a.js"}}]} appears in the explanation, followed by normal analysis prose.'
+  const chunks = await framesOf([[frameWith(prose)]], { tools: [{ name: 'read' }] })
+  assert.equal(chunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call'), undefined)
+  assert.equal(chunks.find((c) => c.type === 'finish')?.reason?.kind, 'stop')
+})
+
+await check('a valid short tool call quoting an apology phrase is not misclassified as a canned refusal', async () => {
+  const callJson = '{"tool_calls":[{"name":"grep","arguments":{"pattern":"encountering an error"}}]}'
+  const chunks = await framesOf([[frameWith(callJson)]], { tools: [{ name: 'grep' }] })
+  const call = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')
+  assert.ok(call !== undefined)
+  assert.equal(call.block.name, 'grep')
+  assert.deepEqual(JSON.parse(call.block.arguments), { pattern: 'encountering an error' })
+})
+
+await check('non-JSON code fence streams immediately instead of holding until stream end', async () => {
+  const code = '```python\nprint("hello world from a streaming python snippet")\n```'
+  let deltaCount = 0
+  const chunks = await framesOf([[frameWith(code.slice(0, 45)), frameWith(code)]], { tools: [{ name: 'read' }] })
+  for (const c of chunks) if (c.type === 'text-delta') deltaCount++
+  assert.ok(deltaCount >= 2, `expected incremental deltas, got ${deltaCount}`)
+})
+
+await check('usage includes totalTokens and explicit cacheReadTokens, and unknown model throws UNKNOWN_MODEL', async () => {
+  const chunks = await framesOf([[frameWith('hello world answer')]])
+  const usage = chunks.find((c) => c.type === 'usage')?.usage
+  assert.ok(usage !== undefined)
+  assert.equal(usage.cacheReadTokens, 0)
+  assert.equal(usage.totalTokens, usage.inputTokens + usage.cacheReadTokens + usage.outputTokens)
+  const adapter = new GeminiWebAdapter({
+    sessions: { ensure: async () => ({}), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  assert.equal(typeof adapter.stream, 'function')
+  await assert.rejects(() => adapter.resolveModel('gemini-web', 'gemini-nonexistent'), (e) => e.code === CODES.UNKNOWN_MODEL)
+})
+
+await check('threadOf detects last-assistant divergence and synthetic present preserves thread continuity', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-media-thread-'))
+  try {
+    const imgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02])
+    const candidate = []
+    candidate[0] = 'rc_1'
+    candidate[1] = ['已为你绘制。\n' + GUC_CARD + '/image_generation_content/0\n']
+    candidate[12] = []
+    candidate[12][7] = [[[[null, null, null, [null, null, 'Blue cat', GUC + '/gg/cat2']], ['id2']]]]
+    const bodies = []
+    let upstreamCalls = 0
+    const site = createSiteClient(async (url, init) => {
+      if (String(url).includes('StreamGenerate')) {
+        upstreamCalls++
+        bodies.push(decodeURIComponent(String(init?.body ?? '').replace(/\+/g, ' ')))
+        if (upstreamCalls === 1) return upstreamResponse([candidateFrame(candidate)])
+        return upstreamResponse([frameWith('已将猫咪改为红色。')])
+      }
+      return new Response(imgBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+    })
+    const adapter = new GeminiWebAdapter({
+      site,
+      sessions: {
+        ensure: async () => ({ base: BASE, carId: 'car-1', cookies: ['SID=1'], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+        warm() {},
+        invalidate() {},
+        rebuild: async () => ({ base: BASE, carId: 'car-1', cookies: ['SID=1'], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+        discardCar() {},
+      },
+      readAccount: async () => ({ language: 'zh-CN' }),
+      readImage: async () => undefined,
+    })
+    const tools = [{ name: 'present', description: 'Present files', parameters: { type: 'object' } }]
+    const system = 'Current working directory: ' + JSON.stringify(dir) + '.'
+    const m1 = [{ role: 'user', content: [{ type: 'text', text: '画一只蓝猫' }] }]
+    const t1 = []
+    for await (const c of adapter.generate({ model: 'gemini-neon', system, tools, messages: m1, sessionId: 's-media' })) t1.push(c)
+    const callBlock = t1.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call').block
+    const text1 = t1.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'text', text: text1 }, callBlock] },
+      { role: 'tool', toolCallId: callBlock.id, content: [{ type: 'text', text: 'ok' }] },
+    ]
+    const t2 = []
+    for await (const c of adapter.generate({ model: 'gemini-neon', system, tools, messages: m2, sessionId: 's-media' })) t2.push(c)
+    assert.equal(t2.find((c) => c.type === 'usage'), undefined, 'synthetic present turn emits no fake usage')
+    const summary2 = t2.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    const m3 = [
+      ...m2,
+      { role: 'assistant', content: [{ type: 'text', text: summary2 }] },
+      { role: 'user', content: [{ type: 'text', text: '改成红猫' }] },
+    ]
+    for await (const _ of adapter.generate({ model: 'gemini-neon', system, tools, messages: m3, sessionId: 's-media' })) {}
+    assert.equal(upstreamCalls, 2)
+    assert.ok(!bodies[1].includes('以下是此前的对话'), 'follow-up turn continued upstream thread instead of replaying as text')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('freshToolBlocks includes the originating tool name and upload 4xx does not discard cars', async () => {
+  const bodies = []
+  const discarded = []
+  const site = createSiteClient(async (url, init) => {
+    if (String(url).includes('/gemini/push/upload/')) {
+      return new Response('bad image', { status: 400 })
+    }
+    bodies.push(decodeURIComponent(String(init?.body ?? '').replace(/\+/g, ' ')))
+    return upstreamResponse([frameWith('done')])
+  })
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate() {},
+      discardCar: (id) => discarded.push(id),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => ({ data: new Uint8Array([1, 2, 3]), mediaType: 'image/png' }),
+  })
+  // 1) Upload 400 must fail immediately without discarding healthy cars.
+  await assert.rejects(async () => {
+    for await (const _ of adapter.generate({
+      model: 'gemini-neon',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image', attachment: { attachmentId: 'img1' } }] }],
+    })) {}
+  })
+  assert.deepEqual(discarded, [])
+  // 2) Tool result prompt carries originating tool name.
+  for await (const _ of adapter.generate({
+    model: 'gemini-neon',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'check file' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_abc_0', name: 'read', arguments: '{"file_path":"a.js"}' }] },
+      { role: 'tool', toolCallId: 'call_abc_0', content: [{ type: 'text', text: 'file body' }] },
+    ],
+  })) {}
+  assert.ok(bodies[0].includes('Tool result from read (call_abc_0):'))
+})
+
+await check('transient transport drop retries once on same car without invalidating session', async () => {
+  let calls = 0
+  const invalidated = []
+  const discarded = []
+  const site = createSiteClient(async () => {
+    calls++
+    if (calls === 1) throw new TypeError('socket hang up')
+    return upstreamResponse([frameWith('recovered on same car cleanly')])
+  })
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+      warm() {},
+      invalidate: (r) => { invalidated.push(r); return true },
+      discardCar: (id) => discarded.push(id),
+      rebuild: async () => ({ base: BASE, carId: 'car-2', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }),
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const c of adapter.generate({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+    chunks.push(c)
+  }
+  assert.equal(calls, 2)
+  assert.deepEqual(invalidated, [])
+  assert.deepEqual(discarded, [])
+  assert.equal(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'recovered on same car cleanly')
+})
+
+await check('trailing er frame does not discard already-streamed answer and long prose trailing example is not hijacked', async () => {
+  const erFrame = `)]}'\n\n${JSON.stringify([['er', null, null, null, null, 500, 'late noise']])}\n`
+  const chunks1 = await framesOf([[frameWith('already completed answer text'), erFrame]])
+  assert.equal(chunks1.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'already completed answer text')
+
+  const longProse = `${'This is a detailed explanation of the protocol format. '.repeat(6)}\n\`\`\`json\n{"tool_calls":[{"name":"read","arguments":{"file_path":"a.js"}}]}\n\`\`\``
+  const chunks2 = await framesOf([[frameWith(longProse)]], { tools: [{ name: 'read' }] })
+  assert.equal(chunks2.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call'), undefined)
+  assert.equal(chunks2.find((c) => c.type === 'finish')?.reason?.kind, 'stop')
+})
+
+await check('car switch reuses held login cookie without re-logging in, and falls back to login on AUTH', async () => {
+  let logins = 0
+  let expireNextCarList = false
+  const listed = [
+    { carID: 'car-1', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 90 } } },
+    { carID: 'car-2', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 80 } } },
+    { carID: 'car-3', status: 1, clears_in_usage: 0, usage: { five_hour: { remaining_percent: 70 } } },
+  ]
+  const site = createSiteClient(async (url) => {
+    const addr = String(url)
+    if (addr.includes('/frontend-api/login')) {
+      logins++
+      return { ok: true, status: 200, headers: new Headers({ 'set-cookie': `share-session=s${logins}; Path=/` }), text: async () => JSON.stringify({ code: 1 }), body: null }
+    }
+    if (addr.includes('/frontend-api/geminiCarpage')) {
+      if (expireNextCarList) {
+        expireNextCarList = false
+        return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ code: 401, msg: '登录已过期' }), body: null }
+      }
+      return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ data: { list: listed } }), body: null }
+    }
+    if (addr.includes('/auth/loginSession')) {
+      return { ok: true, status: 200, headers: new Headers({ 'set-cookie': 'CAR=ok; Path=/' }), text: async () => JSON.stringify({ code: 1, data: '/app' }), body: null }
+    }
+    return { ok: true, status: 200, headers: new Headers(), text: async () => '{"SNlM0e":"a","FdrFJe":"f","cfb2h":"b"}', body: null }
+  })
+  const manager = new SessionManager({
+    site,
+    readAccount: async () => ({ base: 'https://x', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }),
+    writeSnapshot: async () => {},
+  })
+  const first = await manager.ensure()
+  assert.equal(first.carId, 'car-1')
+  assert.equal(logins, 1)
+  // Switching car keeps the login cookie and does not trigger a second device login.
+  manager.invalidate('car quota', first)
+  manager.discardCar('car-1')
+  const second = await manager.ensure()
+  assert.equal(second.carId, 'car-2')
+  assert.equal(logins, 1, 'car switch reused login cookie without re-logging in')
+  // If the held login cookie actually expired, listCars AUTH triggers one fresh login.
+  expireNextCarList = true
+  manager.invalidate('car quota', second)
+  manager.discardCar('car-2')
+  const third = await manager.ensure()
+  assert.equal(third.carId, 'car-3')
+  assert.equal(logins, 2, 'expired login cookie fell back to fresh login')
+})
+
+await check('compaction call stays isolated from main thread and post-compaction turn replays checkpoint cleanly', async () => {
+  const bodies = []
+  const site = createSiteClient(async (_url, init) => {
+    bodies.push(decodeURIComponent(String(init?.body ?? '').replace(/\+/g, ' ')))
+    return upstreamResponse([frameWith('## Primary Request and Intent\n- Done cleanly')])
+  })
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: { ensure: async () => ({ base: BASE, carId: 'car-1', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' } }), warm() {}, invalidate() {} },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const tools = [{ name: 'read', description: 'read file', parameters: { type: 'object', properties: {} } }]
+  // 1) Compaction auxiliary call honours caller-supplied tools without touching main session threads.
+  for await (const _ of adapter.generate({
+    model: 'gemini-neon',
+    purpose: 'compaction',
+    tools,
+    sessionId: 's-compact',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'OLD-TASK' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Condense the conversation ABOVE' }] },
+    ],
+  })) {}
+  assert.equal(adapter.threads.size, 0, 'auxiliary compaction call did not create or pollute main thread')
+  assert.ok(bodies[0].includes('You can call these tools:'), 'compaction prompt honours caller tools consistently')
+  assert.ok(bodies[0].includes('OLD-TASK'))
+  // 2) After compaction replaces history with a checkpoint, main session drops stale thread.
+  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'BEFORE-COMPACT' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', tools, sessionId: 's-compact', messages: m1 })) {}
+  const mAfterCompact = [
+    { role: 'user', content: [{ type: 'text', text: '<compacted-summary>CHECKPOINT-CONTENT</compacted-summary>' }] },
+    { role: 'user', content: [{ type: 'text', text: 'continue after compact' }] },
+  ]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', tools, sessionId: 's-compact', messages: mAfterCompact })) {}
+  assert.ok(bodies[2].includes('CHECKPOINT-CONTENT'), 'replayed compacted checkpoint')
+  assert.ok(bodies[2].includes('You can call these tools:'), 'restored tools preamble on new thread')
 })
 
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch
-

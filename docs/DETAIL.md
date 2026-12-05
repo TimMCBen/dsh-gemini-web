@@ -14,7 +14,8 @@ OpenAI-protocol hop: the adapter speaks the site's own HTTP protocol directly.
 |---|---|
 | `index.js` | Host half: credential-backed account, Settings route, LLM route registration |
 | `src/adapter.mjs` | `LlmAdapter` implementation: request building, stream translation |
-| `src/site.mjs` | The site's HTTP protocol: login, car entry, page tokens, upload, StreamGenerate |
+| `src/site.mjs` | The site's HTTP protocol: login, car entry, page tokens, upload, StreamGenerate, media download |
+| `src/media.mjs` | Generated media persistence (`gemini-media/`) and DSH `present` deliverable bridge |
 | `src/session.mjs` | One long-lived site session: reuse, persistence, car choice, refresh |
 | `src/failure.mjs` | Failure class that survives the Harness boundary |
 | `client.js` | Browser half: the configuration page on the plugin's own card |
@@ -156,11 +157,11 @@ The site's account pool offers many "cars". Three rules matter:
   the pool costs a round trip and only happens when no remembered car is left.
 - **A refused car is dropped, and a dead instance is not retried.** If a car that
   worked before starts refusing, it is forgotten so the next build re-ranks the
-  pool. A car that answers a turn with "temporarily unavailable" (`1061`), a rate
-  limit, or a timeout is treated as a dead **instance**, not a dead request: the
-  turn drops that car and repeats on another one before it ever surfaces to the
-  user — otherwise the same request would be retried against the same dead car
-  and fail identically.
+  pool. A car that answers a turn with "temporarily unavailable" (`1061`), an
+  internal fault (`13`), a rate limit, or a timeout is treated as a dead
+  **instance**, not a dead request: the turn drops that car and repeats on another
+  one before it ever surfaces to the user — otherwise the same request would be
+  retried against the same dead car and fail identically.
 
 A different car means a different conversation space, so threads minted under the
 previous one are unreachable and history falls back to text replay. Any re-entry,
@@ -247,9 +248,18 @@ US$99.99/month dialog and the mode never changes), so no model is invented for i
 ## HTTP status classification
 
 `StreamGenerate` checks its status before reading frames. `401`/`403` become `AUTH`
-so the turn heals the session once and repeats; `429` becomes `RATE_LIMIT`
-(retryable); any other non-2xx becomes `UNKNOWN` and is not retried. Reported as
-`EMPTY_RESPONSE`, an expired cookie looked like the model saying nothing.
+so the turn heals the session once and repeats; `413`, and a `400` that reads as an
+overflow, become `CONTEXT_WINDOW_EXCEEDED`; `429` becomes `RATE_LIMIT` and `408`
+becomes `TIMEOUT` (both retryable); any other non-2xx becomes `SERVER`, which the
+retry policy repeats. Reported as `EMPTY_RESPONSE`, an expired cookie looked like
+the model saying nothing.
+
+Frames can also carry the site's own numeric code instead of a status, and those
+are classified in `streamTurn`: `3` → `CONTEXT_WINDOW_EXCEEDED`, `13`/`1061`/`1097`
+and any `5xx` → `SERVER` (retryable, and the turn moves to another car), `401`/`403`,
+and a `400` on an `er` frame → `AUTH`, `429`/`1155` → `RATE_LIMIT`, `1003`/`1173`
+→ `QUOTA`. Only a code with no known meaning is left `UNKNOWN`, which ends the turn
+without a retry.
 
 Cookie jars are merged by cookie **name**, keeping the newer value. Concatenating
 them sent a renewed session cookie twice in one header, and the site reads the
@@ -257,9 +267,9 @@ first — the stale one.
 
 ## Retry policy
 
-`providerRetryPolicy` asks for `maxRetries: 2` over
-`EMPTY_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT` with a 600 ms→8 s backoff.
-Two retries is measured: observed flakes recovered on the first repetition.
+`providerRetryPolicy` asks for `maxRetries: 10` over
+`EMPTY_RESPONSE/MALFORMED_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT` with a
+500 ms→10 s backoff and `jitterRatio: 0.2` (matching CNB-Pool).
 The refusal retry, the car switch and the session heal live above this policy
 because none is visible to it (one is a successful stream, the other two happen
 before any yield).
@@ -326,6 +336,49 @@ that opened with the same boilerplate shared one upstream conversation. The entr
 also records how many messages the request had when the thread answered: a shorter
 request means the conversation was rewound or forked, so the thread is dropped
 rather than continued.
+
+## Generated media (images, videos, music)
+
+Gemini-Web returns generated media inside `StreamGenerate` candidates across
+four slots (`extractMedia` in `src/site.mjs`):
+
+- plain images (`candidate[12][7][0]`) and image-to-image edits (`candidate[12][0]["8"][0]`);
+- Veo videos (`candidate[12][59]` and protobuf extension map `candidate[12][0]["60"]`);
+- Lyria audio tracks and companion music videos (`candidate[12][86]` and `candidate[12][0]["87"]`).
+
+When `StreamGenerate` returns an asynchronous generation notice (such as
+`video_generation` in `data[2]["7"]`) without a completed candidate, `streamTurn`
+polls `batchexecute` (`hNvQHb`) until the turn settles with text or media (or
+falls back to Gemini's status notice on timeout rather than retrying a duplicate job).
+
+Internal Google placeholder lines (`image_generation_content`, `card_content`,
+including suffixed ids such as `0_1101`) are stripped from user-facing text,
+whitespace-only remnants are suppressed, and `card_content` falls back to
+`candidate[22][0]`.
+
+Because upstream media URLs are temporary and session-authenticated, `downloadMedia`
+fetches them while the turn's cookies are still live — and `adapter.mjs` starts
+prefetching newly discovered media items as soon as their frame arrives during
+`StreamGenerate` so transfer overlaps with the remainder of the stream:
+
+- generated image URLs (both Google hosts and proxied `/gg/` or `/gg-dl/` paths)
+  are upgraded to `=s2048-rj` with automatic fallback to the raw URL;
+- cookies are attached only to the configured site origin and Google media hosts;
+- Veo/Lyria `HTTP 206` responses are polled until `HTTP 200` settles (bounded by timeout);
+- downloaded bytes are sniffed by magic header (`sniffMediaType`) so mismatched `Content-Type` headers (e.g. `image/jpeg` on PNG bytes) still save with the accurate MIME type and extension;
+- HTML login walls are classified as `AUTH`, and response bodies are size-bounded.
+
+`src/media.mjs` saves downloaded files into `<cwd>/gemini-media/` (resolving the
+session working directory from DSH's system prompt and working-directory change
+notices, with OS temp fallback, and omitting noisy `watermarked_img_*` auto-names
+from slugs and descriptions) and bridges them into DSH:
+
+- when the `present` tool is declared, the adapter emits a synthetic `present` tool
+  call (up to 4 files) so DSH renders native deliverable cards, and short-circuits
+  the follow-up tool-result turn locally with the saved file summary (zero extra
+  upstream round trips);
+- when `present` is unavailable, the Markdown file summary is appended directly to
+  the assistant response.
 
 ## Known limits
 

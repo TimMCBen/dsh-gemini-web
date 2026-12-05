@@ -22,6 +22,8 @@ export const CODES = {
   AUTH: 'AUTH',
   /** The site answered, but with nothing usable. */
   EMPTY: 'EMPTY_RESPONSE',
+  /** The site answered with a broken or truncated tool envelope. */
+  MALFORMED: 'MALFORMED_RESPONSE',
   /** The site throttled the request. */
   RATE_LIMIT: 'RATE_LIMIT',
   /** The request timed out waiting for the site. */
@@ -30,6 +32,16 @@ export const CODES = {
   TRANSPORT: 'TRANSPORT',
   /** The site's own quota stop. */
   QUOTA: 'QUOTA',
+  /** The prompt exceeded the upstream context or payload limit. */
+  CONTEXT_WINDOW_EXCEEDED: 'CONTEXT_WINDOW_EXCEEDED',
+  /** The caller aborted the request. */
+  ABORTED: 'ABORTED',
+  /** The requested model id is not offered by this provider. */
+  UNKNOWN_MODEL: 'UNKNOWN_MODEL',
+  /** The site's content filter refused the prompt; different words can succeed. */
+  CONTENT_REFUSED: 'CONTENT_REFUSED',
+  /** Backward-compatible alias for {@link CONTENT_REFUSED}. */
+  CONTENT_FILTERED: 'CONTENT_REFUSED',
   /** Anything the site reported that this adapter cannot classify. */
   SERVER: 'SERVER',
   UNKNOWN: 'UNKNOWN',
@@ -47,7 +59,7 @@ export class GeminiWebError extends Error {
   /**
    * @param {string} message - what failed, in words.
    * @param {string} code - a {@link CODES} value, or a `HTTP_<status>` code.
-   * @param {{ cause?: unknown, retryable?: boolean }} [options] - failure detail.
+   * @param {{ cause?: unknown, retryable?: boolean, refusedWords?: string[] }} [options] - failure detail.
    */
   constructor(message, code, options = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause })
@@ -58,6 +70,10 @@ export class GeminiWebError extends Error {
     this.failure = { message, code }
     /** Whether repeating the identical request can succeed. */
     this.retryable = options.retryable === true
+    if (options.upstreamCode !== undefined) this.upstreamCode = options.upstreamCode
+    // The content filter names what it objected to; the adapter needs them to
+    // resend the same prompt with those words disguised rather than fail.
+    if (options.refusedWords !== undefined) this.refusedWords = options.refusedWords
   }
 }
 
