@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
 
 /** Maximum concurrent media downloads per turn. */
-export const DOWNLOAD_CONCURRENCY = 3
+export const DOWNLOAD_CONCURRENCY = 4
 
 /** Internal auto-generated filenames that add noise instead of descriptive alt text. */
 const RE_GENERIC_ALT = /^(?:watermarked_img|generated_image|image|img)[_-]?\d+(?:\.[a-z0-9]{1,6})?$/i
