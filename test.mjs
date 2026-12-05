@@ -2964,6 +2964,94 @@ await check('adapter holds back incomplete streamed links and restores local lin
   assert.equal(JSON.parse(call.block.arguments).content, 'See [a]' + '(<src/a.mjs#L5>)')
 })
 
+await check('restoreLocalLinks avoids false positives on web terms, external search engines, and verifies workspace files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-link-verify-'))
+  try {
+    await writeFile(join(dir, 'package.json'), '{}')
+    await writeFile(join(dir, 'Makefile'), 'all:')
+    const base = 'https://' + 'chat.proxy.example'
+    const siblingSearch = 'https://' + 'gs.proxy.example/gemini/official/search?q='
+    const otherGeminiSearch = 'https://' + 'cdn.other-mirror.example/gemini/official/search?q='
+    const googleSearch = 'https://' + 'www.' + 'google.com/search?q='
+    const githubSearch = 'https://' + 'github.com/search?q='
+    const link = (label, dest) => `[${label}](${dest})`
+    const cache = new Map()
+    const input = [
+      link('sibling', `<${siblingSearch}src/adapter.mjs%23L10-L20>`),
+      link('mirror', `<${otherGeminiSearch}src/site.mjs>`),
+      link('pkg', `${googleSearch}package.json`),
+      link('make', `${googleSearch}Makefile`),
+      link('Next.js', `${googleSearch}Next.js`),
+      link('Vue.js', `${googleSearch}Vue.js`),
+      link('v20.11', `${googleSearch}v20.11`),
+      link('CI/CD', `${googleSearch}CI%2FCD`),
+      link('TCP/IP', `${googleSearch}TCP%2FIP`),
+      link('Search Google for package.json', `${googleSearch}package.json`),
+      link('extra-param', `${googleSearch}package.json&tbm=isch`),
+      link('github', `${githubSearch}src/adapter.mjs`),
+    ].join(' | ')
+    const out = restoreLocalLinks(input, { base, cwd: dir, existsCache: cache })
+    assert.equal(out, [
+      link('sibling', '<src/adapter.mjs#L10-L20>'),
+      link('mirror', '<src/site.mjs>'),
+      link('pkg', 'package.json'),
+      link('make', 'Makefile'),
+      link('Next.js', `${googleSearch}Next.js`),
+      link('Vue.js', `${googleSearch}Vue.js`),
+      link('v20.11', `${googleSearch}v20.11`),
+      link('CI/CD', `${googleSearch}CI%2FCD`),
+      link('TCP/IP', `${googleSearch}TCP%2FIP`),
+      link('Search Google for package.json', `${googleSearch}package.json`),
+      link('extra-param', `${googleSearch}package.json&tbm=isch`),
+      link('github', `${githubSearch}src/adapter.mjs`),
+    ].join(' | '))
+    assert.equal(cache.get(join(dir, 'package.json')), true)
+    assert.equal(cache.get(join(dir, 'Next.js')), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('adapter incremental streaming holds trailing bracket and reconciles mid-stream rewrites', async () => {
+  const proxy = 'https://' + 'chat.proxy.example'
+  const siblingSearch = 'https://' + 'gs.proxy.example/gemini/official/search?q='
+  const lead = 'Here is a long enough opening sentence before the link: [adapter.mjs:10'
+  const part0 = `${lead}]`
+  const part1 = `${lead}](<${siblingSearch}src/adap`
+  const part2 = `${lead}](<${siblingSearch}src/adapter.mjs%23L10>) and trailing arr[0]`
+  const site = {
+    streamTurn: async (_session, _payload, onGrow) => {
+      onGrow?.({ steps: [], text: part0, media: [] })
+      onGrow?.({ steps: [], text: part1, media: [] })
+      onGrow?.({ steps: [], text: part2, media: [] })
+      return { text: part2, steps: [], conv: 'c3', resp: 'r3', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: proxy, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {},
+      invalidate() {},
+      rebuild: async () => ({ base: proxy, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.generate({
+    model: 'gemini-neon',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'check split bracket' }] }],
+  })) chunks.push(chunk)
+  const deltas = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text)
+  assert.ok(deltas.every((d) => !d.includes('/search?q=')), 'no rewritten URL leaked across ] boundary')
+  const expected = `${lead}]` + '(<src/adapter.mjs#L10>) and trailing arr[0]'
+  assert.equal(deltas.join(''), expected)
+  const endBlock = chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')
+  assert.equal(endBlock?.block?.text, expected)
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch
