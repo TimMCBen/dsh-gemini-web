@@ -2152,6 +2152,7 @@ await check('the advertised window lets DSH compact before the site refuses the 
   const model = await adapter.resolveModel('gemini-web', 'gemini-neon')
   assert.equal(model.context.contextWindow, 400_000)
   assert.equal(model.defaultMaxTokens, 128_000)
+  assert.equal(model.reasoning.defaultEffort, 'high')
   const window = model.context.contextWindow
   const threshold = Math.floor(Math.min(window * 0.8, window - model.defaultMaxTokens - 65_536))
   // 244_039 prompt tokens was the largest the site was ever observed to accept.

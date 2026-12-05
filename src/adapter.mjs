@@ -932,7 +932,7 @@ export class GeminiWebAdapter {
       context: { contextWindow },
       defaultMaxTokens,
       // `auto` lets the site pick the model, which ignores a thinking level.
-      ...suffix === 'auto' ? {} : { reasoning: { efforts: EFFORTS, defaultEffort: 'medium' } },
+      ...suffix === 'auto' ? {} : { reasoning: { efforts: EFFORTS, defaultEffort: 'high' } },
     }
   }
 
