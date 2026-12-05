@@ -17,6 +17,7 @@
  */
 
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, GeminiWebAdapter } from './src/adapter.mjs'
+import { MAX_UPLOAD_FILE_BYTES, mediaTypeForFilename, readLocalMediaFile } from './src/media.mjs'
 import { credHash, SessionManager } from './src/session.mjs'
 import { defaultSiteClient } from './src/site.mjs'
 
@@ -449,11 +450,48 @@ export function apply(ctx, config) {
   // so listing it in that page would offer a row that cannot be configured and
   // imply this plugin is set up the way the others are. The composer's model
   // selector reads the live route directly, so nothing else is affected.
+  /** Resolve a verbatim file attachment to bytes when it is an uploadable media/PDF type. */
+  const readFile = async (ref) => {
+    const attachments = ctx.get('attachments')
+    if (attachments === undefined) return undefined
+    const mediaType = mediaTypeForFilename(ref?.name)
+    if (mediaType === undefined) return undefined
+    try {
+      const hostPath = typeof attachments.fileHostPath === 'function' ? attachments.fileHostPath(ref) : undefined
+      if (typeof hostPath === 'string' && hostPath.length > 0) {
+        return await readLocalMediaFile({ path: hostPath, name: ref.name, mediaType }, undefined, log)
+      }
+      if (typeof attachments.readFileStream === 'function') {
+        if (typeof ref?.bytes === 'number' && ref.bytes > MAX_UPLOAD_FILE_BYTES) {
+          log(`skipping upload of ${ref.name}: exceeds ${MAX_UPLOAD_FILE_BYTES}-byte limit`)
+          return undefined
+        }
+        const chunks = []
+        let total = 0
+        for await (const chunk of attachments.readFileStream(ref)) {
+          total += chunk.byteLength
+          if (total > MAX_UPLOAD_FILE_BYTES) {
+            log(`skipping upload of ${ref.name}: exceeds ${MAX_UPLOAD_FILE_BYTES}-byte limit`)
+            return undefined
+          }
+          chunks.push(chunk)
+        }
+        if (total === 0) return undefined
+        const buf = Buffer.concat(chunks, total)
+        return { data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), mediaType, name: ref.name }
+      }
+    } catch (error) {
+      log(`could not read file attachment: ${error?.message ?? 'unknown'}`)
+    }
+    return undefined
+  }
+
   adapter = new GeminiWebAdapter({
     site: defaultSiteClient,
     sessions,
     readAccount,
     readImage,
+    readFile,
     log,
   })
   ctx.effect(

@@ -11,12 +11,150 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative } from 'node:path'
+import { basename, extname, isAbsolute, join, normalize, relative, resolve } from 'node:path'
 
 /** Maximum concurrent media downloads per turn. */
 export const DOWNLOAD_CONCURRENCY = 4
+
+/** Upper bound on a single user-referenced local file uploaded to Gemini-Web (100 MiB). */
+export const MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024
+
+/** File extensions uploaded natively to Gemini-Web when referenced or attached by the user. */
+const UPLOADABLE_MIME_BY_EXT = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.mpeg': 'video/mpeg',
+  '.mpg': 'video/mpeg',
+  '.3gp': 'video/3gpp',
+  '.flv': 'video/x-flv',
+  '.wmv': 'video/x-ms-wmv',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.flac': 'audio/flac',
+  '.wma': 'audio/x-ms-wma',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.pdf': 'application/pdf',
+}
+
+/** Matches DSH's projected `fileHandleText()` for uploaded non-image FileBlocks. */
+const RE_DSH_FILE_HANDLE = /\[File ("(?:\\.|[^"\\])*") \(\d+ bytes, sha256:[a-f0-9]+\): verbatim read-only copy saved at ("(?:\\.|[^"\\])*")\./gi
+
+/** Matches DSH `@"path with spaces"` and `@path` file mentions (excluding emails). */
+const RE_AT_FILE_MENTION = /(?:^|[\s([{"'，。！？；：（）【】《》])@(?:"([^"\r\n]+)"|([^\s"'<>，。！？；：（）【】《》]+))/g
+
+/**
+ * Return the upload MIME type for a filename, or undefined when the file should
+ * remain a plain path reference (e.g. source code or text files).
+ * @param {string | undefined} filename - leaf filename or path.
+ * @returns {string | undefined} MIME type.
+ */
+export function mediaTypeForFilename(filename) {
+  if (typeof filename !== 'string' || filename.length === 0) return undefined
+  const ext = extname(filename).toLowerCase()
+  return Object.hasOwn(UPLOADABLE_MIME_BY_EXT, ext) ? UPLOADABLE_MIME_BY_EXT[ext] : undefined
+}
+
+/**
+ * Extract uploadable media/PDF files referenced by a user message via either
+ * DSH's projected file-handle text or `@path` / `@"path"` mentions.
+ * @param {string} text - user message text.
+ * @param {string | undefined} [cwd] - active workspace directory for relative paths.
+ * @returns {Array<{ path: string, name: string, mediaType: string }>} deduplicated file descriptors in mention order.
+ */
+export function extractReferencedFiles(text, cwd) {
+  if (typeof text !== 'string' || text.length === 0) return []
+  const candidates = []
+
+  RE_DSH_FILE_HANDLE.lastIndex = 0
+  for (let m = RE_DSH_FILE_HANDLE.exec(text); m !== null; m = RE_DSH_FILE_HANDLE.exec(text)) {
+    const name = parseJsonString(m[1])
+    const rawPath = parseJsonString(m[2])
+    if (rawPath !== undefined) {
+      candidates.push({ index: m.index, rawPath, name })
+    }
+  }
+
+  RE_AT_FILE_MENTION.lastIndex = 0
+  for (let m = RE_AT_FILE_MENTION.exec(text); m !== null; m = RE_AT_FILE_MENTION.exec(text)) {
+    const quoted = m[1]
+    const unquoted = m[2]
+    const rawPath = quoted !== undefined
+      ? quoted.trim()
+      : unquoted.replace(/[.,;:!?)\]}]+$/, '')
+    if (rawPath.length > 0 && !rawPath.endsWith('/') && !rawPath.endsWith('\\')) {
+      candidates.push({ index: m.index, rawPath })
+    }
+  }
+
+  candidates.sort((a, b) => a.index - b.index)
+
+  const seen = new Set()
+  const out = []
+  for (const item of candidates) {
+    const rawPath = item.rawPath
+    const isWinAbs = /^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith('\\\\')
+    let resolved
+    if (isAbsolute(rawPath) || isWinAbs) {
+      resolved = normalize(rawPath)
+    } else if (typeof cwd === 'string' && cwd.length > 0) {
+      resolved = resolve(cwd, rawPath)
+    } else {
+      continue
+    }
+    const name = item.name || basename(resolved)
+    const mediaType = mediaTypeForFilename(name) ?? mediaTypeForFilename(resolved)
+    if (mediaType === undefined) continue
+    const dedupeKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    out.push({ path: resolved, name, mediaType })
+  }
+  return out
+}
+
+/**
+ * Read a local media/PDF file into an upload payload, enforcing existence and size limits.
+ * @param {{ path: string, name: string, mediaType: string }} entry - file descriptor.
+ * @param {AbortSignal | undefined} [signal] - cancellation.
+ * @param {(message: string) => void} [log] - diagnostic logger.
+ * @returns {Promise<{ data: Uint8Array, mediaType: string, name: string } | undefined>}
+ */
+export async function readLocalMediaFile(entry, signal, log) {
+  try {
+    const info = await stat(entry.path)
+    if (!info.isFile() || info.size <= 0) return undefined
+    if (info.size > MAX_UPLOAD_FILE_BYTES) {
+      log?.(`skipping upload of "${entry.name}": size (${formatBytes(info.size)}) exceeds ${formatBytes(MAX_UPLOAD_FILE_BYTES)} limit`)
+      return undefined
+    }
+    const buf = await readFile(entry.path, signal === undefined ? undefined : { signal })
+    return {
+      data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      mediaType: entry.mediaType,
+      name: entry.name,
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error
+    log?.(`could not read referenced file "${entry.name}": ${error?.message ?? 'unknown'}`)
+    return undefined
+  }
+}
 
 /** Internal auto-generated filenames that add noise instead of descriptive alt text. */
 const RE_GENERIC_ALT = /^(?:watermarked_img|generated_image|image|img)[_-]?\d+(?:\.[a-z0-9]{1,6})?$/i

@@ -31,7 +31,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 
 import { CODES, GeminiWebError, asFailure } from './failure.mjs'
-import { DOWNLOAD_CONCURRENCY, PRESENT_CALL_ID_PREFIX, buildPresentToolCall, formatMediaNote, isZhLocale, mapLimit, saveGeneratedMedia, workingDirectoryOf } from './media.mjs'
+import { DOWNLOAD_CONCURRENCY, PRESENT_CALL_ID_PREFIX, buildPresentToolCall, extractReferencedFiles, formatMediaNote, isZhLocale, mapLimit, readLocalMediaFile, saveGeneratedMedia, workingDirectoryOf } from './media.mjs'
 import { CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf } from './site.mjs'
 import { QUOTA_CAR_TTL_MS, SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS } from './session.mjs'
 
@@ -317,6 +317,8 @@ function historyDigest(messages) {
           hash.update(`tc:${block.name ?? ''}:${String(block.arguments ?? '')}\u0000`)
         } else if (block?.type === 'image') {
           hash.update(`img:${block.attachment?.attachmentId ?? ''}:${block.offloaded === true ? '1' : '0'}\u0000`)
+        } else if (block?.type === 'file') {
+          hash.update(`file:${block.attachment?.attachmentId ?? ''}\u0000`)
         }
       }
     }
@@ -780,28 +782,59 @@ function argumentsOf(value) {
  * @param {AbortSignal | undefined} signal - cancellation.
  * @returns {Promise<object[]>} upload payloads.
  */
-async function imagesOf(messages, threaded, readImage, signal) {
+async function attachmentsOf(messages, threaded, { readImage, readFile, readLocalFile = readLocalMediaFile, cwd, log }, signal) {
   const considered = threaded ? freshOf(messages) : [...replayWindow(messages), ...freshOf(messages)]
-  const blocks = []
+  const items = []
   const seenIds = new Set()
-  for (const message of considered) {
-    if (!Array.isArray(message.content)) continue
-    for (const block of message.content) {
-      if (block?.type !== 'image' || block.offloaded === true) continue
-      const id = block.attachment?.attachmentId
-      if (typeof id === 'string' && id.length > 0) {
-        if (seenIds.has(id)) continue
-        seenIds.add(id)
-      }
-      blocks.push({ block, message })
+  const seenPaths = new Set()
+  const pushReferencedText = (text) => {
+    for (const ref of extractReferencedFiles(text, cwd)) {
+      const key = process.platform === 'win32' ? ref.path.toLowerCase() : ref.path
+      if (seenPaths.has(key)) continue
+      seenPaths.add(key)
+      items.push({ kind: 'local', ref })
     }
   }
-  const stored = await mapLimit(blocks, IO_CONCURRENCY, async ({ block }) => {
-    const image = await readImage(block.attachment)
-    return image === undefined ? undefined : { ...image, name: block.attachment?.name }
+  for (const message of considered) {
+    const isUserDialogue = message?.role === 'user' && !isSystemReminder(message) && !isEphemeralTimestamp(message)
+    if (typeof message?.content === 'string') {
+      if (isUserDialogue) pushReferencedText(message.content)
+      continue
+    }
+    if (!Array.isArray(message?.content)) continue
+    for (const block of message.content) {
+      if (block?.type === 'image' && block.offloaded !== true) {
+        const id = block.attachment?.attachmentId
+        if (typeof id === 'string' && id.length > 0) {
+          if (seenIds.has(id)) continue
+          seenIds.add(id)
+        }
+        items.push({ kind: 'image', attachment: block.attachment })
+      } else if (block?.type === 'file' && typeof readFile === 'function') {
+        const id = block.attachment?.attachmentId
+        if (typeof id === 'string' && id.length > 0) {
+          if (seenIds.has(id)) continue
+          seenIds.add(id)
+        }
+        items.push({ kind: 'file', attachment: block.attachment })
+      } else if (isUserDialogue && block?.type === 'text' && typeof block.text === 'string') {
+        pushReferencedText(block.text)
+      }
+    }
+  }
+  const stored = await mapLimit(items, IO_CONCURRENCY, async (item) => {
+    if (item.kind === 'image') {
+      const image = await readImage(item.attachment)
+      return image === undefined ? undefined : { ...image, name: item.attachment?.name }
+    }
+    if (item.kind === 'file') {
+      const file = await readFile(item.attachment)
+      return file === undefined ? undefined : { ...file, name: file.name ?? item.attachment?.name }
+    }
+    return readLocalFile(item.ref, signal, log)
   })
   signal?.throwIfAborted()
-  return stored.filter((image) => image !== undefined)
+  return stored.filter((attachment) => attachment !== undefined)
 }
 
 /**
@@ -1019,10 +1052,18 @@ export class GeminiWebAdapter {
       return
     }
 
+    const resolvedCwd = workingDirectoryOf(systemText, options.messages, this.options.mediaDir)
     let session = await this.options.sessions.ensure(turnSignal)
     let thread = isAuxiliary ? undefined : this.threadOf(key, head, options.messages, options.provider, session.carId)
     let threaded = thread !== undefined
-    let images = await imagesOf(options.messages, threaded, this.options.readImage, turnSignal)
+    const collectAttachments = () => attachmentsOf(options.messages, threaded, {
+      readImage: this.options.readImage,
+      readFile: this.options.readFile,
+      readLocalFile: this.options.readLocalFile,
+      cwd: resolvedCwd.isWorkspace ? resolvedCwd.cwd : undefined,
+      log: this.options.log,
+    }, turnSignal)
+    let images = await collectAttachments()
     let uploaded = []
     let uploadedFor
     let lastPromptBytes = 0
@@ -1163,7 +1204,7 @@ export class GeminiWebAdapter {
       session = dropped === false
         ? await this.options.sessions.ensure(turnSignal)
         : await this.options.sessions.rebuild({ signal: turnSignal })
-      images = await imagesOf(options.messages, threaded, this.options.readImage, turnSignal)
+      images = await collectAttachments()
     }
 
     /**
@@ -1205,7 +1246,7 @@ export class GeminiWebAdapter {
             thread = undefined
             threaded = false
             uploadedFor = undefined
-            images = await imagesOf(options.messages, threaded, this.options.readImage, turnSignal)
+            images = await collectAttachments()
             continue
           }
           // A single socket drop or header timeout is often a transient network
@@ -1242,7 +1283,7 @@ export class GeminiWebAdapter {
             thread = undefined
             threaded = false
             uploadedFor = undefined
-            images = await imagesOf(options.messages, threaded, this.options.readImage, turnSignal)
+            images = await collectAttachments()
             continue
           }
           if (carLevel && nothingShown && carSwitches < MAX_CAR_SWITCHES) {
@@ -1268,7 +1309,7 @@ export class GeminiWebAdapter {
             thread = undefined
             threaded = false
             uploadedFor = undefined
-            images = await imagesOf(options.messages, threaded, this.options.readImage, turnSignal)
+            images = await collectAttachments()
             continue
           }
           if (carSwitches < MAX_CAR_SWITCHES) {
@@ -1344,13 +1385,12 @@ export class GeminiWebAdapter {
     let answer = calls === undefined ? result.text : ''
     let presentCall
     if (calls === undefined && hasMedia) {
-      const { cwd, isWorkspace } = workingDirectoryOf(systemText, options.messages, this.options.mediaDir)
       const { saved, failed } = await saveGeneratedMedia({
         site: this.site,
         session,
         items: result.media,
-        cwd,
-        isWorkspace,
+        cwd: resolvedCwd.cwd,
+        isWorkspace: resolvedCwd.isWorkspace,
         signal: turnSignal,
         log: this.options.log,
         prefetched: prefetchedMedia,
@@ -1472,7 +1512,7 @@ export class GeminiWebAdapter {
     const first = messages.find((message) => message.role === 'user' && !isSystemReminder(message) && !isEphemeralTimestamp(message))
       ?? messages.find((message) => message.role === 'user')
     const attachment = Array.isArray(first?.content)
-      ? first.content.find((block) => block?.type === 'image')?.attachment?.attachmentId
+      ? first.content.find((block) => block?.type === 'image' || block?.type === 'file')?.attachment?.attachmentId
       : undefined
     return createHash('sha256').update(`${textOf(first)}\u0000${attachment ?? ''}`).digest('hex').slice(0, 32)
   }

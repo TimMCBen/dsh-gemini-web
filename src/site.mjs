@@ -471,7 +471,9 @@ export async function pageTokens(base, cookies, signal, options) {
  */
 export async function uploadImage(base, cookies, image, signal, fetchImpl) {
   const name = image.name ?? `image.${image.mediaType.split('/')[1] ?? 'png'}`
+  const byteLength = image.data.byteLength ?? image.data.length
   const reqOpts = fetchImpl ? { fetch: fetchImpl } : undefined
+  const uploadTimeoutMs = Math.max(30_000, Math.min(300_000, 20_000 + Math.ceil(byteLength / (512 * 1024)) * 1_000))
   const shared = {
     'user-agent': UA,
     cookie: cookieHeader(cookies),
@@ -488,7 +490,7 @@ export async function uploadImage(base, cookies, image, signal, fetchImpl) {
       ...shared,
       'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
       'x-goog-upload-command': 'start',
-      'x-goog-upload-header-content-length': String(image.data.length),
+      'x-goog-upload-header-content-length': String(byteLength),
     },
     body: `File name: ${name}`,
   }, reqOpts)
@@ -516,7 +518,7 @@ export async function uploadImage(base, cookies, image, signal, fetchImpl) {
       'x-goog-upload-offset': '0',
     },
     body: image.data,
-  }, reqOpts)
+  }, { ...reqOpts, timeoutMs: uploadTimeoutMs })
   const blob = (await done.text()).trim()
   if (done.status === 429) {
     throw new GeminiWebError('image upload rate limited (HTTP 429)', CODES.RATE_LIMIT, { retryable: true })
@@ -843,8 +845,11 @@ export async function streamTurn(session, payload, onGrow, signal, fetchImpl, op
       CODES.CONTEXT_WINDOW_EXCEEDED,
     )
   }
-  // Large-context replays (200K+ tokens) take longer to upload and prefill before headers arrive.
-  const headerTimeoutMs = options?.headerTimeoutMs ?? Math.min(120_000, 45_000 + Math.floor(body.length / 20_000) * 1_000)
+  // Large-context replays (200K+ tokens) and attached video/audio files take longer to prefill/transcode before headers arrive.
+  const hasHeavyMedia = Array.isArray(payload.inner?.[0]?.[3])
+    && payload.inner[0][3].some((entry) => typeof entry?.[0]?.[3] === 'string' && !entry[0][3].startsWith('image/'))
+  const minHeaderTimeoutMs = hasHeavyMedia ? 90_000 : 45_000
+  const headerTimeoutMs = options?.headerTimeoutMs ?? Math.min(120_000, Math.max(minHeaderTimeoutMs, 45_000 + Math.floor(body.length / 20_000) * 1_000))
   const response = await request(url, {
     method: 'POST',
     signal,

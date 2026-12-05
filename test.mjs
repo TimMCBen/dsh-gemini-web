@@ -5,7 +5,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -13,9 +13,11 @@ import { GeminiWebAdapter } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
+  extractReferencedFiles,
   filenameFor,
   formatMediaNote,
   MEDIA_SUBDIR,
+  mediaTypeForFilename,
   PRESENT_CALL_ID_PREFIX,
   saveGeneratedMedia,
   workingDirectoryOf,
@@ -2779,6 +2781,94 @@ await check('listAvailableCars reuses cookies, reports quotas/cooldown, and sele
   const refreshed = await mgr.listAvailableCars()
   assert.equal(logins, 2)
   assert.equal(refreshed.length, 2)
+})
+
+console.log('non-image media attachments (video/audio/pdf)')
+
+await check('extractReferencedFiles parses @path, quoted @"path", DSH file handles, and skips code/emails', async () => {
+  const text = [
+    '请把街舞片段里的舞者换成奶娃 @C:\\Users\\14704\\Videos\\屏幕录制\\街舞片段.mp4，谢谢！',
+    '再参考 @"C:\\Users\\14704\\Videos\\my dance clip.mov" 和 (@gemini-media/clip.webm).',
+    '[File "demo.mp3" (1024 bytes, sha256:abcdef01): verbatim read-only copy saved at "C:\\\\Users\\\\14704\\\\.dsh\\\\attachments\\\\demo.mp3". Read that path with your file tools.]',
+    '不要上传代码 @src/adapter.mjs 或邮箱 user@example.com 或重复 @C:\\Users\\14704\\Videos\\屏幕录制\\街舞片段.mp4',
+  ].join('\n')
+  const refs = extractReferencedFiles(text, 'C:\\workspace')
+  assert.equal(refs.length, 4)
+  assert.equal(refs[0].name, '街舞片段.mp4')
+  assert.equal(refs[0].mediaType, 'video/mp4')
+  assert.equal(refs[1].name, 'my dance clip.mov')
+  assert.equal(refs[1].mediaType, 'video/quicktime')
+  assert.equal(refs[2].name, 'clip.webm')
+  assert.equal(refs[2].mediaType, 'video/webm')
+  assert.ok(refs[2].path.includes('workspace') && refs[2].path.endsWith('clip.webm'))
+  assert.equal(refs[3].name, 'demo.mp3')
+  assert.equal(refs[3].mediaType, 'audio/mpeg')
+  assert.equal(mediaTypeForFilename('src/adapter.mjs'), undefined)
+  assert.equal(mediaTypeForFilename('paper.pdf'), 'application/pdf')
+})
+
+await check('adapter uploads user-referenced local video and DSH file handle alongside images into inner[0][3]', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-video-attach-'))
+  try {
+    const videoPath = join(dir, '街舞片段.mp4')
+    const audioPath = join(dir, 'bgm.mp3')
+    await writeFile(videoPath, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]))
+    await writeFile(audioPath, Buffer.from('ID3-fake-audio'))
+    const uploadedItems = []
+    let capturedInner
+    const site = {
+      uploadImage: async (_base, _cookies, item) => {
+        uploadedItems.push({ name: item.name, mediaType: item.mediaType, bytes: item.data.byteLength })
+        return [[[`/contrib_service/ttl_1d/${item.name}`, 1, null, item.mediaType, 'u'], item.name, null, null, null, null, null, null, [0]]]
+      },
+      streamTurn: async (_session, payload) => {
+        capturedInner = payload.inner
+        return { text: 'video generation started', steps: [], conv: 'c1', resp: 'r1', media: [] }
+      },
+    }
+    const logs = []
+    const adapter = new GeminiWebAdapter({
+      site,
+      sessions: {
+        ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+        warm() {},
+        invalidate() {},
+        rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+        discardCar() {},
+      },
+      readAccount: async () => ({}),
+      readImage: async () => ({ data: new Uint8Array([1, 2, 3]), mediaType: 'image/png' }),
+      readFile: async (ref) => ({ data: new Uint8Array([9, 8]), mediaType: 'application/pdf', name: ref.name }),
+      log: (msg) => logs.push(msg),
+    })
+    const handleText = `[File "bgm.mp3" (14 bytes, sha256:12345678): verbatim read-only copy saved at ${JSON.stringify(audioPath)}. Read that path with your file tools.]`
+    const messages = [
+      { role: 'assistant', content: [{ type: 'text', text: `忽略助手消息里的 @${videoPath}` }] },
+      {
+        role: 'user',
+        content: [
+          { type: 'image', attachment: { attachmentId: 'img-1', name: 'baby.png' } },
+          { type: 'file', attachment: { attachmentId: 'file-1', name: 'script.pdf', bytes: 2 } },
+          { type: 'text', text: `换成奶娃 @${videoPath} 并参考 @${join(dir, 'missing.mp4')}\n${handleText}` },
+        ],
+      },
+    ]
+    const chunks = []
+    for await (const chunk of adapter.generate({ model: 'gemini-neon', messages })) chunks.push(chunk)
+    assert.equal(uploadedItems.length, 4)
+    assert.deepEqual(uploadedItems.map((i) => [i.name, i.mediaType]), [
+      ['baby.png', 'image/png'],
+      ['script.pdf', 'application/pdf'],
+      ['街舞片段.mp4', 'video/mp4'],
+      ['bgm.mp3', 'audio/mpeg'],
+    ])
+    assert.equal(capturedInner[0][3].length, 4)
+    assert.equal(capturedInner[0][3][2][0][3], 'video/mp4')
+    assert.equal(capturedInner[0][3][2][1], '街舞片段.mp4')
+    assert.ok(logs.some((line) => line.includes('missing.mp4')))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 console.log(`\n${checks} checks passed`)
