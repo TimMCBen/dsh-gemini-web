@@ -30,10 +30,10 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { basename, isAbsolute, normalize, resolve } from 'node:path'
 
 import { CODES, GeminiWebError, asFailure } from './failure.mjs'
-import { DOWNLOAD_CONCURRENCY, PRESENT_CALL_ID_PREFIX, buildPresentToolCall, extractReferencedFiles, formatMediaNote, isZhLocale, mapLimit, readLocalMediaFile, saveGeneratedMedia, workingDirectoryOf } from './media.mjs'
+import { DOWNLOAD_CONCURRENCY, PRESENT_CALL_ID_PREFIX, buildPresentToolCall, extractReferencedFiles, formatBytes, formatMediaNote, isAttachableMediaType, isZhLocale, mapLimit, mediaTypeForFilename, readLocalMediaFile, readLocalMediaFileDetailed, saveGeneratedMedia, workingDirectoryOf } from './media.mjs'
 import { CODE_THREAD_DEAD, buildInner, defaultSiteClient, levelOf, modeOf } from './site.mjs'
 import { QUOTA_CAR_TTL_MS, SESSION_TTL_MS, TRANSIENT_CAR_TTL_MS } from './session.mjs'
 
@@ -76,6 +76,58 @@ const IO_CONCURRENCY = 4
 
 /** Maximum content-filter respell retries per turn when multiple words are flagged. */
 const MAX_MASK_RETRIES = 3
+
+/** Maximum internal virtual-tool rounds executed inside a single `generate()` turn. */
+const MAX_INTERNAL_TOOL_ROUNDS = 4
+
+/** Maximum model-initiated car switches within a single `generate()` turn. */
+const MAX_INTERNAL_CAR_SWITCHES = 3
+
+/** Maximum files accepted in a single `attach_media` call. */
+const MAX_ATTACH_MEDIA_FILES = 10
+
+/**
+ * Provider-private virtual tools exposed ONLY to Gemini-Web models.
+ *
+ * They are injected into Gemini-Web's prompt preamble and executed entirely
+ * inside `GeminiWebAdapter.generate()`, so they never appear in DSH's global
+ * tool registry, never pollute session history, and never affect other model
+ * providers.
+ */
+const INTERNAL_TOOLS = [
+  {
+    name: 'attach_media',
+    description: 'Attach local video, audio, or PDF files (max 100 MiB each) to this Gemini-Web turn so you can view, listen to, or read them directly. Use this for video, audio, or PDF files instead of read or read_image.',
+    parameters: {
+      type: 'object',
+      properties: {
+        paths: {
+          type: 'array',
+          description: 'Local file paths (absolute or relative to the current working directory) of video, audio, or PDF files to attach.',
+          items: { type: 'string' },
+        },
+      },
+      required: ['paths'],
+    },
+  },
+  {
+    name: 'switch_car',
+    description: 'Switch to another Gemini-Web account instance (car) and retry in a fresh upstream session. Call this immediately instead of apologizing when image, video, or music generation (or another request) fails due to quota limits, rate limits, or account/region/feature restrictions on the current car, or when the user asks to switch cars.',
+    parameters: {
+      type: 'object',
+      properties: {
+        reason: {
+          type: 'string',
+          description: 'Short reason for switching (e.g. "image generation quota reached", "video generation limit", "music generation restricted").',
+        },
+        car_id: {
+          type: 'string',
+          description: 'Optional specific car id to switch to. Omit to automatically pick the best other available car.',
+        },
+      },
+    },
+  },
+]
 
 /**
  * The site's canned refusal, returned in place of a real answer.
@@ -976,6 +1028,89 @@ async function attachmentsOf(messages, threaded, { readImage, readFile, readLoca
   return stored.filter((attachment) => attachment !== undefined)
 }
 
+/** Format adapter-internal virtual tool exchanges for threaded follow-up or full replay. */
+function formatInternalExchanges(exchanges, latestOnly) {
+  const parts = []
+  for (const entry of exchanges) {
+    if (!latestOnly) {
+      parts.push(`Assistant called ${entry.call.name} [${entry.call.id}](${entry.call.arguments})`)
+    }
+    const label = entry.isError ? 'Tool error from' : 'Tool result from'
+    parts.push(`${label} ${entry.call.name} (${entry.call.id}):\n${entry.resultText}`)
+  }
+  return parts.join('\n\n')
+}
+
+/** Execute an adapter-internal `attach_media` call, reading requested video/audio/PDF files. */
+async function resolveAttachMediaCall(call, { cwd, readLocalFile, signal, log }) {
+  let args
+  try { args = JSON.parse(call.arguments) } catch { args = {} }
+  const rawList = Array.isArray(args?.paths)
+    ? args.paths
+    : (typeof args?.paths === 'string' ? [args.paths] : (typeof args?.path === 'string' ? [args.path] : []))
+  const cleaned = rawList.filter((item) => typeof item === 'string' && item.trim().length > 0).map((item) => item.trim())
+  if (cleaned.length === 0) {
+    return { files: [], isError: true, text: 'attach_media requires at least one file path in "paths".' }
+  }
+  const truncated = cleaned.length > MAX_ATTACH_MEDIA_FILES
+  const batch = cleaned.slice(0, MAX_ATTACH_MEDIA_FILES)
+  const seen = new Set()
+  const files = []
+  const errors = []
+  for (const rawPath of batch) {
+    const isWinAbs = /^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith('\\\\')
+    let resolved
+    if (isAbsolute(rawPath) || isWinAbs) {
+      resolved = normalize(rawPath)
+    } else if (typeof cwd === 'string' && cwd.length > 0) {
+      resolved = resolve(cwd, rawPath)
+    } else {
+      errors.push(`"${rawPath}": relative path cannot be resolved without a workspace directory`)
+      continue
+    }
+    const dedupeKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    const name = basename(resolved)
+    const mediaType = mediaTypeForFilename(resolved)
+    if (!isAttachableMediaType(mediaType)) {
+      if (typeof mediaType === 'string' && mediaType.startsWith('image/')) {
+        errors.push(`"${rawPath}": use read_image for image files; attach_media is for video, audio, and PDF files`)
+      } else {
+        errors.push(`"${rawPath}": unsupported file type (attach_media only supports video, audio, and PDF files)`)
+      }
+      continue
+    }
+    if (typeof readLocalFile === 'function') {
+      const loaded = await readLocalFile({ path: resolved, name, mediaType }, signal, log)
+      if (loaded === undefined) {
+        errors.push(`"${rawPath}": could not read file`)
+      } else {
+        files.push({ ...loaded, name: loaded.name ?? name, path: resolved })
+      }
+    } else {
+      const outcome = await readLocalMediaFileDetailed({ path: resolved, name, mediaType }, signal)
+      if (!outcome.ok) {
+        errors.push(`"${rawPath}": ${outcome.error}`)
+      } else {
+        files.push({ ...outcome.file, path: resolved })
+      }
+    }
+  }
+  const lines = []
+  if (files.length > 0) {
+    const summary = files.map((file) => `${file.name} (${file.mediaType}, ${formatBytes(file.data.byteLength)})`).join(', ')
+    lines.push(`Attached ${files.length} file${files.length === 1 ? '' : 's'} to this turn: ${summary}. The file content is attached directly to this message—inspect it and answer the user.`)
+  }
+  if (truncated) {
+    lines.push(`Note: capped at ${MAX_ATTACH_MEDIA_FILES} files per call; remaining paths were skipped.`)
+  }
+  if (errors.length > 0) {
+    lines.push(`Failed to attach:\n${errors.map((err) => `- ${err}`).join('\n')}`)
+  }
+  return { files, isError: files.length === 0, text: lines.join('\n\n') }
+}
+
 /**
  * The adapter. It is a plain object with the method set the registry calls;
  * see the module note for why it cannot extend the published base class.
@@ -994,6 +1129,8 @@ export class GeminiWebAdapter {
     this.threads = new Map()
     /** Pending media summary notes keyed by synthetic `present` tool call id. */
     this.pendingMediaNotes = new Map()
+    /** Queued local media files from mixed internal+external tool batches, keyed by thread key. */
+    this.pendingAttachments = new Map()
     /** Number of concurrent turns in flight, so background refresh waits for idle. */
     this.activeTurns = 0
   }
@@ -1126,6 +1263,7 @@ export class GeminiWebAdapter {
   /** Forget every upstream conversation; a rebuilt session invalidates all of them. */
   clearThreads() {
     this.threads.clear()
+    this.pendingAttachments.clear()
   }
 
   /**
@@ -1149,9 +1287,15 @@ export class GeminiWebAdapter {
     const account = (await this.options.readAccount()) ?? {}
     const language = account.language ?? 'zh-CN'
     const isAuxiliary = typeof options.purpose === 'string' && options.purpose.length > 0
-    const hasTools = Array.isArray(options.tools) && options.tools.length > 0
+    const callerTools = Array.isArray(options.tools) ? options.tools : []
+    const internalTools = !isAuxiliary && callerTools.length > 0
+      ? INTERNAL_TOOLS.filter((tool) => !callerTools.some((offered) => offered?.name === tool.name))
+      : []
+    const internalToolNames = new Set(internalTools.map((tool) => tool.name))
+    const offeredTools = internalTools.length > 0 ? [...callerTools, ...internalTools] : callerTools
+    const hasTools = offeredTools.length > 0
     const systemText = systemPromptOf(options)
-    const head = [toolsPreamble(options.tools), systemText].filter(Boolean).join('\n\n')
+    const head = [toolsPreamble(offeredTools), systemText].filter(Boolean).join('\n\n')
     const key = this.threadKey(options.messages, options.sessionId)
     const fresh = freshOf(options.messages)
     if (
@@ -1195,17 +1339,55 @@ export class GeminiWebAdapter {
     let session = await this.options.sessions.ensure(turnSignal)
     let thread = isAuxiliary ? undefined : this.threadOf(key, head, options.messages, options.provider, session.carId)
     let threaded = thread !== undefined
-    const collectAttachments = () => attachmentsOf(options.messages, threaded, {
-      readImage: this.options.readImage,
-      readFile: this.options.readFile,
-      readLocalFile: this.options.readLocalFile,
-      cwd: resolvedCwd.isWorkspace ? resolvedCwd.cwd : undefined,
-      log: this.options.log,
-    }, turnSignal)
+    const queuedAttachments = !isAuxiliary && this.pendingAttachments.has(key)
+      ? this.pendingAttachments.get(key)
+      : []
+    if (queuedAttachments.length > 0) this.pendingAttachments.delete(key)
+    const turnAttachedFiles = [...queuedAttachments]
+    const mergeAttachments = (baseList, extraList) => {
+      if (extraList.length === 0) return baseList
+      const out = [...baseList]
+      const seenPaths = new Set(
+        baseList
+          .map((item) => item?.path)
+          .filter((p) => typeof p === 'string' && p.length > 0)
+          .map((p) => (process.platform === 'win32' ? p.toLowerCase() : p)),
+      )
+      for (const item of extraList) {
+        const keyPath = typeof item?.path === 'string' && item.path.length > 0
+          ? (process.platform === 'win32' ? item.path.toLowerCase() : item.path)
+          : undefined
+        if (keyPath !== undefined) {
+          if (seenPaths.has(keyPath)) continue
+          seenPaths.add(keyPath)
+        }
+        out.push(item)
+      }
+      return out
+    }
+    const collectAttachments = async () => mergeAttachments(
+      await attachmentsOf(options.messages, threaded, {
+        readImage: this.options.readImage,
+        readFile: this.options.readFile,
+        readLocalFile: this.options.readLocalFile,
+        cwd: resolvedCwd.isWorkspace ? resolvedCwd.cwd : undefined,
+        log: this.options.log,
+      }, turnSignal),
+      turnAttachedFiles,
+    )
     let images = await collectAttachments()
     let uploaded = []
     let uploadedFor
     let lastPromptBytes = 0
+    /** History of adapter-internal virtual tool exchanges during this `generate()` call. */
+    const internalExchanges = []
+    /** Threaded follow-up prompt produced by the immediately preceding internal tool round. */
+    let pendingThreadedPrompt
+    /** External calls pre-extracted when a mixed internal+external tool batch ran. */
+    let mixedExternalCalls
+    /** Text committed in earlier internal rounds before a tail internal tool call looped. */
+    let committedText = ''
+    let roundStreamedText = ''
     /** In-flight media downloads started as soon as StreamGenerate emits a media frame. */
     let prefetchedMedia = new Map()
     /** Per-attempt abort controller so retries cancel stale prefetch downloads. */
@@ -1297,22 +1479,24 @@ export class GeminiWebAdapter {
             push({ type: 'block-start', index: textIndex, blockType: 'text' })
           }
           push({ type: 'text-delta', index: textIndex, text: delta })
-          streamedText += delta
+          roundStreamedText += delta
+          streamedText = committedText + roundStreamedText
           textSent = streamedText.length
         }
         return
       }
       // Fallback when upstream rewrote an earlier prefix mid-stream.
       const safeText = trimIncompleteLink(restoreLocalLinks(update.text, linkOptsFor()))
-      if (safeText.length > textSent && safeText.startsWith(streamedText)) {
+      if (safeText.length > roundStreamedText.length && safeText.startsWith(roundStreamedText)) {
         if (!textStarted) {
           textStarted = true
           textIndex = nextIndex++
           push({ type: 'block-start', index: textIndex, blockType: 'text' })
         }
-        push({ type: 'text-delta', index: textIndex, text: safeText.slice(textSent) })
-        streamedText = safeText
-        textSent = safeText.length
+        push({ type: 'text-delta', index: textIndex, text: safeText.slice(roundStreamedText.length) })
+        roundStreamedText = safeText
+        streamedText = committedText + roundStreamedText
+        textSent = streamedText.length
       }
     }
 
@@ -1335,7 +1519,15 @@ export class GeminiWebAdapter {
       prefetchedMedia = new Map()
       await uploadAll()
       turnSignal.throwIfAborted()
-      const raw = promptOf(options.messages, head, threaded, hasTools)
+      let raw
+      if (threaded && pendingThreadedPrompt !== undefined) {
+        raw = pendingThreadedPrompt
+      } else {
+        raw = promptOf(options.messages, head, threaded, hasTools)
+        if (!threaded && internalExchanges.length > 0) {
+          raw = `${raw}\n\n${formatInternalExchanges(internalExchanges, false)}`
+        }
+      }
       const prompt = masked.size === 0 ? raw : maskWords(raw, masked)
       // The one real size limit is the site's 10MiB on the encoded body, and
       // only streamTurn() can see that body. A second cap here would necessarily
@@ -1366,6 +1558,7 @@ export class GeminiWebAdapter {
       this.options.sessions.discardCar?.(session.carId, ttlMs)
       thread = undefined
       threaded = false
+      pendingThreadedPrompt = undefined
       uploadedFor = undefined
       session = dropped === false
         ? await this.options.sessions.ensure(turnSignal)
@@ -1397,13 +1590,16 @@ export class GeminiWebAdapter {
       let threadReset = false
       let apologies = 0
       let maskRetries = 0
+      let internalRounds = 0
+      let internalCarSwitches = 0
+      let internalLimitWarned = false
       for (;;) {
         let turn
         try {
           turn = await turnOnce()
         } catch (error) {
           if (turnSignal.aborted) throw error
-          const nothingShown = !textStarted
+          const nothingShown = roundStreamedText.length === 0
           // Upstream 1097 means this specific thread is dead: drop only this
           // thread and replay on the same car without nuking other agents.
           if (error?.upstreamCode === CODE_THREAD_DEAD && threaded && nothingShown && !threadReset) {
@@ -1411,6 +1607,7 @@ export class GeminiWebAdapter {
             this.threads.delete(key)
             thread = undefined
             threaded = false
+            pendingThreadedPrompt = undefined
             uploadedFor = undefined
             images = await collectAttachments()
             continue
@@ -1448,6 +1645,7 @@ export class GeminiWebAdapter {
               : await this.options.sessions.rebuild({ signal: turnSignal })
             thread = undefined
             threaded = false
+            pendingThreadedPrompt = undefined
             uploadedFor = undefined
             images = await collectAttachments()
             continue
@@ -1465,7 +1663,7 @@ export class GeminiWebAdapter {
           throw error
         }
         const hasMedia = Array.isArray(turn.media) && turn.media.length > 0
-        const isEmpty = !textStarted && !hasMedia && turn.text.trim().length === 0
+        const isEmpty = roundStreamedText.length === 0 && !hasMedia && turn.text.trim().length === 0
         if (isEmpty) {
           // A live thread can silently go stale and answer with empty frames;
           // reset just this thread first before discarding the car.
@@ -1474,6 +1672,7 @@ export class GeminiWebAdapter {
             this.threads.delete(key)
             thread = undefined
             threaded = false
+            pendingThreadedPrompt = undefined
             uploadedFor = undefined
             images = await collectAttachments()
             continue
@@ -1485,22 +1684,204 @@ export class GeminiWebAdapter {
           }
           throw new GeminiWebError('Gemini-Web returned no content', CODES.EMPTY, { retryable: true })
         }
+        const turnCalls = hasTools && !hasMedia
+          ? toolCallsOf(turn.text, offeredTools, { allowTail: roundStreamedText.length === 0 || roundStreamedText.length <= 200, linkOpts: linkOptsFor() })
+          : undefined
         // A long answer that merely mentions an error phrase is not an apology,
         // and a valid tool envelope whose arguments happen to quote an error
         // phrase must never be misclassified as a canned refusal.
-        if (textStarted || hasMedia || !isApology(turn.text) || (hasTools && toolCallsOf(turn.text, options.tools) !== undefined)) return turn
-        // A refusal is never the answer. Once the one switch has been spent the
-        // cars are refusing together, so fail loudly: the runtime retries a
-        // thrown failure, and the user sees an error instead of a fake answer.
-        if (apologySwitched) {
-          throw new GeminiWebError('every car returned a canned refusal', CODES.SERVER, { retryable: true })
+        if (roundStreamedText.length === 0 && !hasMedia && isApology(turn.text) && turnCalls === undefined) {
+          // A refusal is never the answer. Once the one switch has been spent the
+          // cars are refusing together, so fail loudly: the runtime retries a
+          // thrown failure, and the user sees an error instead of a fake answer.
+          if (apologySwitched) {
+            throw new GeminiWebError('every car returned a canned refusal', CODES.SERVER, { retryable: true })
+          }
+          apologies++
+          if (apologies > APOLOGY_RETRIES) {
+            // The same car keeps refusing: this is a car window, not a fluke.
+            apologySwitched = true
+            await switchCar('the car returned a canned refusal')
+          }
+          continue
         }
-        apologies++
-        if (apologies > APOLOGY_RETRIES) {
-          // The same car keeps refusing: this is a car window, not a fluke.
-          apologySwitched = true
-          await switchCar('the car returned a canned refusal')
+        if (internalTools.length === 0 || turnCalls === undefined) return turn
+        const internalCalls = turnCalls.filter((call) => internalToolNames.has(call.name))
+        if (internalCalls.length === 0) return turn
+        const externalCalls = turnCalls.filter((call) => !internalToolNames.has(call.name))
+        if (internalRounds >= MAX_INTERNAL_TOOL_ROUNDS) {
+          if (externalCalls.length > 0) {
+            mixedExternalCalls = externalCalls
+            return turn
+          }
+          if (internalLimitWarned) return turn
+          internalLimitWarned = true
+          const limitExchanges = internalCalls.map((call) => ({
+            call,
+            isError: true,
+            resultText: 'Internal tool call limit reached for this turn. Answer the user directly without calling attach_media or switch_car.',
+          }))
+          internalExchanges.push(...limitExchanges)
+          if (turn.conv && turn.resp) {
+            thread = { conv: turn.conv, resp: turn.resp }
+            threaded = true
+            pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(limitExchanges, true)}`
+            images = []
+            uploadedFor = undefined
+          } else {
+            thread = undefined
+            threaded = false
+            pendingThreadedPrompt = undefined
+            uploadedFor = undefined
+            images = await collectAttachments()
+          }
+          if (roundStreamedText.length > 0) {
+            committedText = streamedText
+            if (committedText.length > 0 && !committedText.endsWith('\n')) {
+              push({ type: 'text-delta', index: textIndex, text: '\n\n' })
+              committedText += '\n\n'
+              streamedText = committedText
+              textSent = streamedText.length
+            }
+            roundStreamedText = ''
+          }
+          emittedRawLen = 0
+          emittedRawPrefix = ''
+          holding = true
+          continue
         }
+        internalRounds++
+        const roundExchanges = []
+        const newFiles = []
+        let switched = false
+        for (const call of internalCalls) {
+          if (call.name === 'attach_media') {
+            const outcome = await resolveAttachMediaCall(call, {
+              cwd: resolvedCwd.isWorkspace ? resolvedCwd.cwd : undefined,
+              readLocalFile: this.options.readLocalFile,
+              signal: turnSignal,
+              log: this.options.log,
+            })
+            if (outcome.files.length > 0) {
+              newFiles.push(...outcome.files)
+              const merged = mergeAttachments(turnAttachedFiles, outcome.files)
+              turnAttachedFiles.length = 0
+              turnAttachedFiles.push(...merged)
+            }
+            roundExchanges.push({ call, isError: outcome.isError, resultText: outcome.text })
+          } else if (call.name === 'switch_car') {
+            let args
+            try { args = JSON.parse(call.arguments) } catch { args = {} }
+            const reason = typeof args?.reason === 'string' && args.reason.trim().length > 0
+              ? args.reason.trim()
+              : 'model requested car switch'
+            const requestedCarId = typeof args?.car_id === 'string' && args.car_id.trim().length > 0
+              ? args.car_id.trim()
+              : undefined
+            if (internalCarSwitches >= MAX_INTERNAL_CAR_SWITCHES) {
+              roundExchanges.push({
+                call,
+                isError: true,
+                resultText: 'Car switch limit reached for this turn. Inform the user about the quota or account restriction.',
+              })
+              continue
+            }
+            internalCarSwitches++
+            const prevCarId = session.carId
+            if (requestedCarId !== undefined && typeof this.options.sessions.selectCar === 'function') {
+              try {
+                session = await this.options.sessions.selectCar(requestedCarId, turnSignal)
+                switched = true
+                thread = undefined
+                threaded = false
+                pendingThreadedPrompt = undefined
+                uploadedFor = undefined
+                images = await collectAttachments()
+                roundExchanges.push({
+                  call,
+                  isError: false,
+                  resultText: `Switched from car "${prevCarId ?? 'unknown'}" to car "${session.carId ?? requestedCarId}" (reason: ${reason}). You are now in a fresh session on the new car—retry the user's request now.`,
+                })
+              } catch (error) {
+                if (turnSignal.aborted) throw error
+                roundExchanges.push({
+                  call,
+                  isError: true,
+                  resultText: `Failed to switch to car "${requestedCarId}": ${error?.message ?? 'unknown'}.`,
+                })
+              }
+            } else {
+              try {
+                await switchCar(`model requested car switch: ${reason}`, QUOTA_CAR_TTL_MS)
+                switched = true
+                if (session.carId !== undefined && session.carId === prevCarId) {
+                  roundExchanges.push({
+                    call,
+                    isError: false,
+                    resultText: `Attempted to switch cars (reason: ${reason}), but no other car was available; still on car "${session.carId}". Inform the user if the restriction persists.`,
+                  })
+                } else {
+                  roundExchanges.push({
+                    call,
+                    isError: false,
+                    resultText: `Switched from car "${prevCarId ?? 'unknown'}" to car "${session.carId ?? 'unknown'}" (reason: ${reason}). You are now in a fresh session on the new car—retry the user's request now.`,
+                  })
+                }
+              } catch (error) {
+                if (turnSignal.aborted) throw error
+                roundExchanges.push({
+                  call,
+                  isError: true,
+                  resultText: `Could not switch to another car: ${error?.message ?? 'unknown'}. Inform the user that no other usable car is currently available.`,
+                })
+              }
+            }
+          }
+        }
+        if (externalCalls.length > 0) {
+          if (newFiles.length > 0 && !isAuxiliary) {
+            const existing = this.pendingAttachments.get(key) ?? []
+            this.pendingAttachments.set(key, mergeAttachments(existing, newFiles))
+            while (this.pendingAttachments.size > 32) {
+              this.pendingAttachments.delete(this.pendingAttachments.keys().next().value)
+            }
+          }
+          mixedExternalCalls = externalCalls
+          return turn
+        }
+        internalExchanges.push(...roundExchanges)
+        if (!switched) {
+          if (turn.conv && turn.resp) {
+            thread = { conv: turn.conv, resp: turn.resp }
+            threaded = true
+            pendingThreadedPrompt = `${THREADED_TOOLS_REMINDER}\n\n${formatInternalExchanges(roundExchanges, true)}`
+            images = newFiles
+            uploadedFor = undefined
+          } else {
+            thread = undefined
+            threaded = false
+            pendingThreadedPrompt = undefined
+            uploadedFor = undefined
+            images = await collectAttachments()
+          }
+        }
+        if (roundStreamedText.length > 0) {
+          committedText = streamedText
+          if (committedText.length > 0 && !committedText.endsWith('\n')) {
+            push({ type: 'text-delta', index: textIndex, text: '\n\n' })
+            committedText += '\n\n'
+            streamedText = committedText
+            textSent = streamedText.length
+          }
+          roundStreamedText = ''
+        }
+        emittedRawLen = 0
+        emittedRawPrefix = ''
+        holding = true
+        sameCarRetried = false
+        apologies = 0
+        apologySwitched = false
+        threadReset = false
       }
     }
 
@@ -1544,14 +1925,15 @@ export class GeminiWebAdapter {
     // A tool envelope is not prose, so it must be recognized before the held-back
     // tail is emitted — emitting first would stream the JSON as the answer.
     const finalLinkOpts = linkOptsFor()
-    const calls = toolCallsOf(result.text, options.tools, { allowTail: !textStarted || textSent <= 200, linkOpts: finalLinkOpts })
+    const calls = mixedExternalCalls ?? toolCallsOf(result.text, callerTools, { allowTail: roundStreamedText.length === 0 || roundStreamedText.length <= 200, linkOpts: finalLinkOpts })
     const hasMedia = Array.isArray(result.media) && result.media.length > 0
-    if (calls === undefined && !textStarted && !hasMedia && hasTools && looksLikeBrokenEnvelope(result.text)) {
+    if (calls === undefined && roundStreamedText.length === 0 && !hasMedia && hasTools && looksLikeBrokenEnvelope(result.text)) {
       throw new GeminiWebError('malformed or truncated tool_calls envelope', CODES.MALFORMED, { retryable: true })
     }
-    const restoredText = result.text.startsWith(emittedRawPrefix)
-      ? streamedText + restoreLocalLinks(result.text.slice(emittedRawLen), linkOptsFor(emittedRawPrefix.slice(-160)))
+    const roundRestoredText = result.text.startsWith(emittedRawPrefix)
+      ? roundStreamedText + restoreLocalLinks(result.text.slice(emittedRawLen), linkOptsFor(emittedRawPrefix.slice(-160)))
       : restoreLocalLinks(result.text, finalLinkOpts)
+    const restoredText = committedText + roundRestoredText
     let answer = calls === undefined ? restoredText : ''
     let presentCall
     if (calls === undefined && hasMedia) {

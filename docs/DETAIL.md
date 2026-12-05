@@ -380,6 +380,26 @@ from slugs and descriptions) and bridges them into DSH:
 - when `present` is unavailable, the Markdown file summary is appended directly to
   the assistant response.
 
+## Provider-private virtual tools (`attach_media` & `switch_car`)
+
+Because Gemini-Web bridges tools in its own prompt preamble rather than through
+DSH's global tool registry, two Gemini-Web-only virtual tools are injected into
+`offeredTools` (on non-auxiliary turns with tools) and executed entirely inside
+`GeminiWebAdapter.generate()`, keeping other model providers completely unaffected:
+
+- **`attach_media`**: lets the model attach local video, audio, or PDF files (up to
+  100 MiB each, 10 per call) directly into `inner[0][3]` on the same upstream thread
+  so Gemini-Web can view, listen to, or read them natively. Non-media paths and
+  images return a structured error (directing images to `read_image`). When batched
+  with external DSH tools, loaded attachments are queued per session for the next
+  turn while only external calls are emitted to DSH.
+- **`switch_car`**: lets the model switch to another account instance (car) when
+  image, video, or music generation hits a quota or account/feature restriction (or
+  when the user asks to switch). Omitting `car_id` discards the current car with
+  `QUOTA_CAR_TTL_MS` and rebuilds on the best other car; passing `car_id` routes
+  through `sessions.selectCar()`. Both replay the turn in a fresh session on the new
+  car, bounded by `MAX_INTERNAL_CAR_SWITCHES` per turn.
+
 ## Known limits
 
 - **Not an official Gemini API.** The site is a third-party account pool; its

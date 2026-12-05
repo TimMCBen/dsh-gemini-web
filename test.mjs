@@ -3052,6 +3052,311 @@ await check('adapter incremental streaming holds trailing bracket and reconciles
   assert.equal(endBlock?.block?.text, expected)
 })
 
+console.log('gemini-web private virtual tools (attach_media & switch_car)')
+
+await check('attach_media attaches local video/audio/pdf internally on the same thread without leaking to DSH', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-gw-attach-'))
+  try {
+    const videoPath = join(dir, 'clip.mp4')
+    const audioPath = join(dir, 'voice.mp3')
+    const pdfPath = join(dir, 'paper.pdf')
+    const codePath = join(dir, 'app.js')
+    await writeFile(videoPath, Buffer.from('fake-mp4-bytes'))
+    await writeFile(audioPath, Buffer.from('fake-mp3-bytes'))
+    await writeFile(pdfPath, Buffer.from('%PDF-1.7'))
+    await writeFile(codePath, Buffer.from('console.log(1)'))
+
+    const prompts = []
+    const uploaded = []
+    const threadsSent = []
+    let callIndex = 0
+    const site = {
+      uploadImage: async (_base, _cookies, file) => {
+        uploaded.push({ name: file.name, mediaType: file.mediaType, bytes: file.data.byteLength })
+        return [[[ `/blob/${file.name}`, 1, null, file.mediaType, 'u' ], file.name]]
+      },
+      streamTurn: async (_session, payload) => {
+        prompts.push(payload.inner[0][0])
+        threadsSent.push(payload.inner[2])
+        callIndex++
+        if (callIndex === 1) {
+          return {
+            text: JSON.stringify({
+              tool_calls: [{
+                name: 'attach_media',
+                arguments: { paths: ['clip.mp4', audioPath, 'paper.pdf', 'app.js', 'missing.mp4'] },
+              }],
+            }),
+            steps: [],
+            conv: 'conv-media',
+            resp: 'resp-1',
+            media: [],
+          }
+        }
+        return {
+          text: 'Inspected clip.mp4, voice.mp3, and paper.pdf successfully.',
+          steps: [],
+          conv: 'conv-media',
+          resp: 'resp-2',
+          media: [],
+        }
+      },
+    }
+    const adapter = new GeminiWebAdapter({
+      site,
+      sessions: {
+        ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+        warm() {},
+        invalidate() {},
+        rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+        discardCar() {},
+      },
+      readAccount: async () => ({}),
+      readImage: async () => undefined,
+    })
+    const chunks = []
+    for await (const chunk of adapter.generate({
+      model: 'gemini-neon',
+      system: `Current working directory: ${JSON.stringify(dir)}.`,
+      tools: [{ name: 'read', description: 'read text', parameters: { type: 'object', properties: {} } }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Please inspect the media files in this folder' }] }],
+    })) chunks.push(chunk)
+
+    assert.equal(callIndex, 2)
+    assert.ok(prompts[0].includes('"name":"attach_media"'), 'attach_media injected into Gemini-Web tools preamble')
+    assert.ok(prompts[0].includes('"name":"switch_car"'), 'switch_car injected into Gemini-Web tools preamble')
+    assert.deepEqual(threadsSent[0], null)
+    assert.deepEqual(threadsSent[1], ['conv-media', 'resp-1'], 'follow-up continues on the same upstream thread')
+    assert.deepEqual(
+      uploaded.map((u) => [u.name, u.mediaType]),
+      [['clip.mp4', 'video/mp4'], ['voice.mp3', 'audio/mpeg'], ['paper.pdf', 'application/pdf']],
+    )
+    assert.ok(prompts[1].includes('Attached 3 files to this turn'), 'model receives confirmation of attached files')
+    assert.ok(prompts[1].includes('unsupported file type'), 'non-media file error reported to model')
+    assert.ok(prompts[1].includes('file not found'), 'missing file error reported to model')
+    assert.equal(chunks.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').length, 0, 'attach_media never leaks as a DSH tool-call')
+    const textBlock = chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')
+    assert.equal(textBlock?.block?.text, 'Inspected clip.mp4, voice.mp3, and paper.pdf successfully.')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('attach_media mixed with external tool queues media for next turn and emits only external call', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-gw-mixed-'))
+  try {
+    await writeFile(join(dir, 'doc.pdf'), Buffer.from('%PDF-1.4'))
+    const uploadedTurns = []
+    let callIndex = 0
+    const site = {
+      uploadImage: async (_base, _cookies, file) => {
+        uploadedTurns.push({ turn: callIndex + 1, name: file.name, mediaType: file.mediaType })
+        return [[[ `/blob/${file.name}`, 1, null, file.mediaType, 'u' ], file.name]]
+      },
+      streamTurn: async () => {
+        callIndex++
+        if (callIndex === 1) {
+          return {
+            text: JSON.stringify({
+              tool_calls: [
+                { name: 'attach_media', arguments: { paths: ['doc.pdf'] } },
+                { name: 'read', arguments: { file_path: 'notes.txt' } },
+              ],
+            }),
+            steps: [],
+            conv: 'conv-mix',
+            resp: 'resp-1',
+            media: [],
+          }
+        }
+        return { text: 'Done reading both.', steps: [], conv: 'conv-mix', resp: 'resp-2', media: [] }
+      },
+    }
+    const adapter = new GeminiWebAdapter({
+      site,
+      sessions: {
+        ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+        warm() {},
+        invalidate() {},
+        rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+        discardCar() {},
+      },
+      readAccount: async () => ({}),
+      readImage: async () => undefined,
+    })
+    const tools = [{ name: 'read', description: 'read text', parameters: { type: 'object', properties: {} } }]
+    const sys = `Current working directory: ${JSON.stringify(dir)}.`
+    const m1 = [{ role: 'user', content: [{ type: 'text', text: 'check doc and notes' }] }]
+    const chunks1 = []
+    for await (const chunk of adapter.generate({ model: 'gemini-neon', sessionId: 's-mix', system: sys, tools, messages: m1 })) chunks1.push(chunk)
+    const emittedCalls = chunks1.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block)
+    assert.equal(emittedCalls.length, 1)
+    assert.equal(emittedCalls[0].name, 'read')
+    assert.equal(uploadedTurns.length, 0, 'queued attachment waits for follow-up turn')
+
+    const m2 = [
+      ...m1,
+      { role: 'assistant', content: [{ type: 'tool-call', ...emittedCalls[0] }] },
+      { role: 'tool', toolCallId: emittedCalls[0].id, content: [{ type: 'text', text: 'hello notes' }] },
+    ]
+    const chunks2 = []
+    for await (const chunk of adapter.generate({ model: 'gemini-neon', sessionId: 's-mix', system: sys, tools, messages: m2 })) chunks2.push(chunk)
+    assert.deepEqual(uploadedTurns, [{ turn: 2, name: 'doc.pdf', mediaType: 'application/pdf' }])
+    assert.equal(chunks2.find((c) => c.type === 'block-end' && c.block.type === 'text')?.block?.text, 'Done reading both.')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+await check('switch_car discards quota-limited car, switches to a fresh car, and retries within the same turn', async () => {
+  const discarded = []
+  const seenCars = []
+  const prompts = []
+  let activeCar = 'car-1'
+  let selectedCar
+  const sessions = {
+    ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: activeCar }),
+    warm() {},
+    invalidate() { return true },
+    discardCar(carId, ttlMs) { discarded.push({ carId, ttlMs }) },
+    rebuild: async () => {
+      activeCar = activeCar === 'car-1' ? 'car-2' : 'car-3'
+      return { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: activeCar }
+    },
+    selectCar: async (carId) => {
+      selectedCar = carId
+      activeCar = carId
+      return { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: activeCar }
+    },
+  }
+  let turnCount = 0
+  const site = {
+    streamTurn: async (session, payload) => {
+      seenCars.push(session.carId)
+      prompts.push(payload.inner[0][0])
+      turnCount++
+      if (turnCount === 1) {
+        return {
+          text: JSON.stringify({
+            tool_calls: [{ name: 'switch_car', arguments: { reason: 'image generation quota reached' } }],
+          }),
+          steps: [],
+          conv: 'conv-1',
+          resp: 'resp-1',
+          media: [],
+        }
+      }
+      return {
+        text: 'Generated your image on the new car.',
+        steps: [],
+        conv: 'conv-2',
+        resp: 'resp-2',
+        media: [],
+      }
+    },
+  }
+  const adapter = new GeminiWebAdapter({ site, sessions, readAccount: async () => ({}), readImage: async () => undefined })
+  const tools = [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }]
+  const chunks = []
+  for await (const chunk of adapter.generate({
+    model: 'gemini-neon',
+    tools,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Draw a sunset' }] }],
+  })) chunks.push(chunk)
+
+  assert.deepEqual(seenCars, ['car-1', 'car-2'])
+  assert.deepEqual(discarded, [{ carId: 'car-1', ttlMs: QUOTA_CAR_TTL_MS }])
+  assert.ok(prompts[1].includes('Switched from car "car-1" to car "car-2"'), 'new car prompt explains switch and asks to retry')
+  assert.equal(chunks.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').length, 0, 'switch_car never leaks as a DSH tool-call')
+  assert.equal(chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')?.block?.text, 'Generated your image on the new car.')
+
+  // Explicit car_id routes through sessions.selectCar.
+  let explicitCount = 0
+  const explicitSite = {
+    streamTurn: async (session) => {
+      explicitCount++
+      if (explicitCount === 1) {
+        return {
+          text: JSON.stringify({ tool_calls: [{ name: 'switch_car', arguments: { car_id: 'car-9', reason: 'user requested' } }] }),
+          steps: [], conv: 'c-a', resp: 'r-a', media: [],
+        }
+      }
+      return { text: `Now on ${session.carId}`, steps: [], conv: 'c-b', resp: 'r-b', media: [] }
+    },
+  }
+  const explicitAdapter = new GeminiWebAdapter({ site: explicitSite, sessions, readAccount: async () => ({}), readImage: async () => undefined })
+  const chunks2 = []
+  for await (const chunk of explicitAdapter.generate({
+    model: 'gemini-neon',
+    tools,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'switch to car-9' }] }],
+  })) chunks2.push(chunk)
+  assert.equal(selectedCar, 'car-9')
+  assert.equal(chunks2.find((c) => c.type === 'block-end' && c.block.type === 'text')?.block?.text, 'Now on car-9')
+})
+
+await check('switch_car enforces per-turn switch limit and auxiliary calls do not receive internal tools', async () => {
+  let switches = 0
+  let activeCar = 'car-1'
+  const sessions = {
+    ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: activeCar }),
+    warm() {},
+    invalidate() { return true },
+    discardCar() {},
+    rebuild: async () => {
+      switches++
+      activeCar = `car-${switches + 1}`
+      return { base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: activeCar }
+    },
+  }
+  const prompts = []
+  const site = {
+    streamTurn: async (_session, payload) => {
+      prompts.push(payload.inner[0][0])
+      if (prompts.length <= 4) {
+        return {
+          text: JSON.stringify({ tool_calls: [{ name: 'switch_car', arguments: { reason: 'quota' } }] }),
+          steps: [], conv: `c-${prompts.length}`, resp: `r-${prompts.length}`, media: [],
+        }
+      }
+      return { text: 'All cars are out of quota.', steps: [], conv: 'c-end', resp: 'r-end', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({ site, sessions, readAccount: async () => ({}), readImage: async () => undefined })
+  const tools = [{ name: 'read', description: 'read', parameters: { type: 'object', properties: {} } }]
+  const chunks = []
+  for await (const chunk of adapter.generate({
+    model: 'gemini-neon',
+    tools,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'generate video' }] }],
+  })) chunks.push(chunk)
+  assert.equal(switches, 3, 'capped at MAX_INTERNAL_CAR_SWITCHES')
+  assert.ok(prompts[4].includes('Car switch limit reached for this turn'))
+  assert.equal(chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')?.block?.text, 'All cars are out of quota.')
+
+  // Auxiliary calls (e.g. compaction) must not receive attach_media / switch_car.
+  const auxPrompts = []
+  const auxAdapter = new GeminiWebAdapter({
+    site: {
+      streamTurn: async (_session, payload) => {
+        auxPrompts.push(payload.inner[0][0])
+        return { text: 'summary', steps: [], conv: 'c-aux', resp: 'r-aux', media: [] }
+      },
+    },
+    sessions,
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  for await (const _ of auxAdapter.generate({
+    model: 'gemini-neon',
+    purpose: 'compaction',
+    tools,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize' }] }],
+  })) {}
+  assert.ok(!auxPrompts[0].includes('"name":"attach_media"'))
+  assert.ok(!auxPrompts[0].includes('"name":"switch_car"'))
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

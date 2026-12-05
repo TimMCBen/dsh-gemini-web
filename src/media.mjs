@@ -70,6 +70,12 @@ export function mediaTypeForFilename(filename) {
   return Object.hasOwn(UPLOADABLE_MIME_BY_EXT, ext) ? UPLOADABLE_MIME_BY_EXT[ext] : undefined
 }
 
+/** Whether a MIME type is a video, audio, or PDF file supported by `attach_media`. */
+export function isAttachableMediaType(mediaType) {
+  return typeof mediaType === 'string'
+    && (mediaType.startsWith('video/') || mediaType.startsWith('audio/') || mediaType === 'application/pdf')
+}
+
 /**
  * Extract uploadable media/PDF files referenced by a user message via either
  * DSH's projected file-handle text or `@path` / `@"path"` mentions.
@@ -129,6 +135,35 @@ export function extractReferencedFiles(text, cwd) {
 }
 
 /**
+ * Read a local media/PDF file into an upload payload with a structured reason on failure.
+ * @param {{ path: string, name: string, mediaType: string }} entry - file descriptor.
+ * @param {AbortSignal | undefined} [signal] - cancellation.
+ * @returns {Promise<{ ok: true, file: { data: Uint8Array, mediaType: string, name: string } } | { ok: false, error: string }>}
+ */
+export async function readLocalMediaFileDetailed(entry, signal) {
+  try {
+    const info = await stat(entry.path)
+    if (!info.isFile()) return { ok: false, error: 'not a regular file' }
+    if (info.size <= 0) return { ok: false, error: 'file is empty' }
+    if (info.size > MAX_UPLOAD_FILE_BYTES) {
+      return { ok: false, error: `size (${formatBytes(info.size)}) exceeds ${formatBytes(MAX_UPLOAD_FILE_BYTES)} limit` }
+    }
+    const buf = await readFile(entry.path, signal === undefined ? undefined : { signal })
+    return {
+      ok: true,
+      file: {
+        data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+        mediaType: entry.mediaType,
+        name: entry.name,
+      },
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error
+    return { ok: false, error: error?.code === 'ENOENT' ? 'file not found' : (error?.message ?? 'unknown') }
+  }
+}
+
+/**
  * Read a local media/PDF file into an upload payload, enforcing existence and size limits.
  * @param {{ path: string, name: string, mediaType: string }} entry - file descriptor.
  * @param {AbortSignal | undefined} [signal] - cancellation.
@@ -136,24 +171,12 @@ export function extractReferencedFiles(text, cwd) {
  * @returns {Promise<{ data: Uint8Array, mediaType: string, name: string } | undefined>}
  */
 export async function readLocalMediaFile(entry, signal, log) {
-  try {
-    const info = await stat(entry.path)
-    if (!info.isFile() || info.size <= 0) return undefined
-    if (info.size > MAX_UPLOAD_FILE_BYTES) {
-      log?.(`skipping upload of "${entry.name}": size (${formatBytes(info.size)}) exceeds ${formatBytes(MAX_UPLOAD_FILE_BYTES)} limit`)
-      return undefined
-    }
-    const buf = await readFile(entry.path, signal === undefined ? undefined : { signal })
-    return {
-      data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
-      mediaType: entry.mediaType,
-      name: entry.name,
-    }
-  } catch (error) {
-    if (signal?.aborted) throw error
-    log?.(`could not read referenced file "${entry.name}": ${error?.message ?? 'unknown'}`)
-    return undefined
+  const outcome = await readLocalMediaFileDetailed(entry, signal)
+  if (outcome.ok) return outcome.file
+  if (outcome.error !== 'not a regular file' && outcome.error !== 'file is empty') {
+    log?.(`could not read referenced file "${entry.name}": ${outcome.error}`)
   }
+  return undefined
 }
 
 /** Internal auto-generated filenames that add noise instead of descriptive alt text. */
@@ -278,7 +301,7 @@ export function filenameFor(item, ext, index, now = new Date()) {
 }
 
 /** Human-readable byte size. */
-function formatBytes(bytes) {
+export function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
