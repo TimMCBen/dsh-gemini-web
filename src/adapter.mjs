@@ -158,7 +158,10 @@ function mayBeEnvelope(text) {
 }
 
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
-const THREADED_TOOLS_REMINDER = 'To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.'
+const THREADED_TOOLS_REMINDER = 'To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose (use forward slashes / in Markdown file links).'
+
+/** One-shot corrective prompt when the model emits an unparseable or truncated tool_calls envelope. */
+const MALFORMED_ENVELOPE_RETRY_PROMPT = 'Your previous tool_calls JSON was malformed or truncated and could not be parsed. Reply again with ONLY a valid, complete {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n; if a command has complex nested quotes, simplify it or write a script file first.'
 
 /**
  * Reasoning efforts the named models accept.
@@ -267,8 +270,9 @@ function toolsPreamble(tools) {
     '',
     'When you need a tool, reply with ONLY a JSON object in this exact shape and nothing else:',
     '{"tool_calls":[{"name":"<tool name>","arguments":{...}}]}',
-    'You may batch multiple independent calls in one tool_calls array. Escape double quotes as \\" and newlines as \\n inside JSON string values.',
+    'You may batch multiple independent calls in one tool_calls array. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n inside JSON string values.',
     'If no tool is needed, answer normally in prose. Never mix prose with the JSON envelope.',
+    'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., C:/Users/name/.dir/file) so backslashes before punctuation like \\. are not stripped.',
   ].join('\n')
 }
 
@@ -606,8 +610,18 @@ function repairJson(raw) {
       for (; i < raw.length; i++) {
         const c = raw[i]
         if (c === '\\') {
-          out += c
-          if (i + 1 < raw.length) out += raw[++i]
+          const next = raw[i + 1]
+          const validEscape = next !== undefined && (
+            '"\\/bfnrt'.includes(next)
+            || (next === 'u' && /^[0-9a-fA-F]{4}/.test(raw.slice(i + 2, i + 6)))
+          )
+          if (validEscape) {
+            out += c + next
+            i++
+          } else {
+            // Escape lone backslashes (e.g. Windows paths \U, regex \d, \.) so JSON.parse succeeds.
+            out += '\\\\'
+          }
           continue
         }
         if (c === '\n') { out += '\\n'; continue }
@@ -620,8 +634,11 @@ function repairJson(raw) {
           if (isKey) {
             closes = next === ':'
           } else if (parent === '{') {
-            if (next === undefined || next === '}') {
+            if (next === undefined) {
               closes = true
+            } else if (next === '}') {
+              const k = nextNonWs(raw, j + 1)
+              closes = raw[k] === undefined || raw[k] === '}' || raw[k] === ']' || raw[k] === ','
             } else if (next === ',') {
               const k = nextNonWs(raw, j + 1)
               closes = raw[k] === '}' || (raw[k] === '"' && looksLikeObjectKey(raw, k))
@@ -1593,6 +1610,7 @@ export class GeminiWebAdapter {
       let internalRounds = 0
       let internalCarSwitches = 0
       let internalLimitWarned = false
+      let malformedRetried = false
       for (;;) {
         let turn
         try {
@@ -1703,6 +1721,30 @@ export class GeminiWebAdapter {
             apologySwitched = true
             await switchCar('the car returned a canned refusal')
           }
+          continue
+        }
+        if (
+          roundStreamedText.length === 0
+          && !hasMedia
+          && hasTools
+          && turnCalls === undefined
+          && looksLikeBrokenEnvelope(turn.text)
+          && !malformedRetried
+          && turn.conv
+          && turn.resp
+        ) {
+          malformedRetried = true
+          const raw = turn.text.trim()
+          const preview = raw.length <= 240 ? raw : `${raw.slice(0, 120)} ... ${raw.slice(-120)}`
+          this.options.log?.(`retrying malformed tool_calls envelope once (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
+          thread = { conv: turn.conv, resp: turn.resp }
+          threaded = true
+          pendingThreadedPrompt = MALFORMED_ENVELOPE_RETRY_PROMPT
+          images = []
+          uploadedFor = undefined
+          emittedRawLen = 0
+          emittedRawPrefix = ''
+          holding = true
           continue
         }
         if (internalTools.length === 0 || turnCalls === undefined) return turn
@@ -1882,6 +1924,7 @@ export class GeminiWebAdapter {
         apologies = 0
         apologySwitched = false
         threadReset = false
+        malformedRetried = false
       }
     }
 
@@ -1928,6 +1971,9 @@ export class GeminiWebAdapter {
     const calls = mixedExternalCalls ?? toolCallsOf(result.text, callerTools, { allowTail: roundStreamedText.length === 0 || roundStreamedText.length <= 200, linkOpts: finalLinkOpts })
     const hasMedia = Array.isArray(result.media) && result.media.length > 0
     if (calls === undefined && roundStreamedText.length === 0 && !hasMedia && hasTools && looksLikeBrokenEnvelope(result.text)) {
+      const raw = result.text.trim()
+      const preview = raw.length <= 240 ? raw : `${raw.slice(0, 120)} ... ${raw.slice(-120)}`
+      this.options.log?.(`malformed tool_calls envelope (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
       throw new GeminiWebError('malformed or truncated tool_calls envelope', CODES.MALFORMED, { retryable: true })
     }
     const roundRestoredText = result.text.startsWith(emittedRawPrefix)

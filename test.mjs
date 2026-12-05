@@ -978,10 +978,66 @@ await check('unbalanced leading brace does not abort scanning for a later tool e
   assert.equal(call.block.name, 'read')
 })
 
-await check('a truncated tool_calls envelope fails as retryable MALFORMED_RESPONSE instead of stopping', async () => {
+await check('invalid backslash escapes and inline "} inside JSON strings are repaired into tool calls', async () => {
+  // Real-world unescaped Windows paths (\U, \u without 4 hex, \.) + regex (\d, \s) + inline "} before code.
+  const rawBroken = String.raw`{"tool_calls":[{"name":"pwsh","arguments":{"description":"Inspect mp4","command":"node -e 'const p = "C:\Users\users\.agents\v.mp4"; const r = /\d+\s\.mp4/; const o = {a: "x"}; console.log(o, "\u0041");'"}}]}`
+  const chunks = await framesOf([[frameWith(rawBroken)]], { tools: [{ name: 'pwsh' }] })
+  const call = chunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(call !== undefined, 'repaired invalid backslashes and inline "} quote')
+  assert.equal(call.block.name, 'pwsh')
+  const args = JSON.parse(call.block.arguments)
+  assert.ok(args.command.includes(String.raw`C:\Users\users\.agents\v.mp4`))
+  assert.ok(args.command.includes(String.raw`/\d+\s\.mp4/`))
+  assert.ok(args.command.includes('{a: "x"}'))
+  assert.ok(args.command.includes('A'), 'valid \u0041 escape preserved')
+})
+
+await check('a malformed tool_calls envelope retries once with corrective feedback before failing as MALFORMED_RESPONSE', async () => {
   const truncated = '{"tool_calls":[{"name":"edit","arguments":{"file_path":"a.js","old_string":"abc'
+  const fixed = '{"tool_calls":[{"name":"edit","arguments":{"file_path":"a.js","old_string":"abc","new_string":"def"}}]}'
+  const prompts = []
+  const logs = []
+  let turnIdx = 0
+  const site = {
+    streamTurn: async (_session, payload) => {
+      prompts.push(String(payload?.inner?.[0]?.[0] ?? ''))
+      turnIdx++
+      return {
+        text: turnIdx === 1 ? truncated : fixed,
+        steps: [],
+        conv: 'c-fix',
+        resp: `r-${turnIdx}`,
+        media: [],
+      }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {},
+      invalidate() {},
+      rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    log: (msg) => logs.push(msg),
+  })
+  const recovered = []
+  for await (const c of adapter.generate({ model: 'gemini-neon', tools: [{ name: 'edit' }], messages: [{ role: 'user', content: [{ type: 'text', text: 'fix' }] }] })) {
+    recovered.push(c)
+  }
+  const call = recovered.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(call !== undefined, 'recovered after one corrective feedback retry')
+  assert.equal(call.block.name, 'edit')
+  assert.equal(prompts.length, 2)
+  assert.ok(prompts[1].includes('malformed or truncated'), 'feedback prompt explains parse failure')
+  assert.ok(logs.some((line) => line.includes('retrying malformed tool_calls envelope once')), 'diagnostic log emitted')
+
+  // When both the initial turn and the corrective retry are truncated, fail loudly as retryable MALFORMED_RESPONSE.
   await assert.rejects(
-    () => framesOf([[frameWith(truncated)]], { tools: [{ name: 'edit' }] }),
+    () => framesOf([[frameWith(truncated)], [frameWith(truncated)]], { tools: [{ name: 'edit' }] }),
     (error) => error.code === CODES.MALFORMED && error.retryable === true,
   )
 })
@@ -3463,6 +3519,40 @@ await check('getPlanInfo caches plan, reuses login cookies, and retries on AUTH'
   const cached = await manager.getPlanInfo()
   assert.equal(cached, plan)
   assert.equal(profileCalls, 2)
+})
+
+await check('tool prompts instruct forward slashes in Markdown file links on first and threaded turns', async () => {
+  const prompts = []
+  const site = {
+    streamTurn: async (_session, payload) => {
+      prompts.push(String(payload?.inner?.[0]?.[0] ?? ''))
+      return { text: 'reply long enough to settle cleanly without holding back', steps: [], conv: 'c1', resp: `r${prompts.length}`, media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {},
+      invalidate() {},
+      rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const tools = [{ name: 'read' }]
+  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'first' }] }]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m1, tools })) {}
+  const m2 = [
+    ...m1,
+    { role: 'assistant', content: [{ type: 'text', text: 'reply long enough to settle cleanly without holding back' }] },
+    { role: 'user', content: [{ type: 'text', text: 'second' }] },
+  ]
+  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m2, tools })) {}
+  assert.equal(prompts.length, 2)
+  assert.ok(prompts[0].includes('forward slashes (/) even for Windows paths'), 'turn 1 preamble includes forward-slash link rule')
+  assert.ok(prompts[1].includes('use forward slashes / in Markdown file links'), 'turn 2 threaded reminder reinforces forward-slash link rule')
 })
 
 console.log(`\n${checks} checks passed`)
