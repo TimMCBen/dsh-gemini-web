@@ -663,6 +663,36 @@ await check('available cars render with quota and manual switch updates active c
   assert.ok(texts(tree).join(' ').includes('已切换到车道 pro-2002'))
 })
 
+await check('plan expiry renders tier, remaining days, expired, and unsubscribed states', async () => {
+  const future = new Date(Date.now() + 5 * 86_400_000 + 3_600_000)
+  const pad = (n) => String(n).padStart(2, '0')
+  const futureStr = `${future.getFullYear()}-${pad(future.getMonth() + 1)}-${pad(future.getDate())} ${pad(future.getHours())}:${pad(future.getMinutes())}:${pad(future.getSeconds())}`
+  const mounted = mount(() => ({
+    body: {
+      ...configured,
+      plan: { expireTime: futureStr, active: true, isLongTerm: false, tier: 'Pro' },
+    },
+  }))
+  const tree = await mounted.mount()
+  const shown = texts(tree).join(' ')
+  assert.ok(shown.includes('套餐到期'))
+  assert.ok(shown.includes('Pro'))
+  assert.ok(shown.includes('剩余 5 天'))
+
+  // Expired plan still shows even when the session is not live.
+  const expiredMounted = mount((body) => {
+    if (body.op === 'plan') {
+      return { body: { ...configured, session: { live: false }, plan: { expireTime: '2020-01-01 00:00:00', active: false, isLongTerm: false, tier: 'Pro' } } }
+    }
+    return { body: { ...configured, session: { live: false } } }
+  })
+  await expiredMounted.mount()
+  const expiredTree = await expiredMounted.settle()
+  const expiredText = texts(expiredTree).join(' ')
+  assert.ok(expiredText.includes('套餐到期'))
+  assert.ok(expiredText.includes('已过期'))
+})
+
 console.log('locales')
 
 await check('both dictionaries carry the same keys', async () => {

@@ -54,7 +54,14 @@ window.__ModuleLoader__.load({
       sessionBadgeIdle: '未连接',
       sessionCar: '当前车道',
       sessionNone: '还没有建立会话',
-      sessionExpires: '有效期至',
+      sessionExpires: '会话有效期',
+      planExpires: '套餐到期',
+      planLongTerm: '长期有效',
+      planUnsubscribed: '未订阅',
+      planExpired: '已过期',
+      planLeftDays: '剩余 {n} 天',
+      planLeftHours: '剩余 {n} 小时',
+      planLeftSoon: '不足 1 小时',
       sessionHint: '登录状态会保留并在后台续期，正常情况下只登录一次。',
       carsTitle: '可用车道',
       carsLoad: '查看可用车道',
@@ -124,7 +131,14 @@ window.__ModuleLoader__.load({
       sessionBadgeIdle: 'Not connected',
       sessionCar: 'Active car',
       sessionNone: 'No session yet',
-      sessionExpires: 'Valid until',
+      sessionExpires: 'Session valid until',
+      planExpires: 'Plan expires',
+      planLongTerm: 'Long-term',
+      planUnsubscribed: 'Not subscribed',
+      planExpired: 'Expired',
+      planLeftDays: '{n}d left',
+      planLeftHours: '{n}h left',
+      planLeftSoon: '< 1h left',
       sessionHint: 'The login is kept and refreshed in the background, so it normally happens once.',
       carsTitle: 'Available cars',
       carsLoad: 'View available cars',
@@ -367,6 +381,15 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-state-success-primary);
   border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 35%, transparent);
 }
+.gmw-carTag[data-tone="warn"] {
+  color: var(--dsw-alias-state-warning-primary, #d97706);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warning-primary, #d97706) 35%, transparent);
+}
+.gmw-carTag[data-tone="error"] {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, transparent);
+}
+.gmw-planVal { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
 `
 
     /**
@@ -420,6 +443,7 @@ window.__ModuleLoader__.load({
       contextWindow: typeof body.contextWindow === 'number' && Number.isSafeInteger(body.contextWindow) && body.contextWindow > 0 ? body.contextWindow : 400_000,
       maxTokens: typeof body.maxTokens === 'number' && Number.isSafeInteger(body.maxTokens) && body.maxTokens > 0 ? body.maxTokens : 128_000,
       session: body.session !== null && typeof body.session === 'object' ? body.session : { live: false },
+      plan: body.plan !== null && typeof body.plan === 'object' ? body.plan : undefined,
     })
 
     /** One labelled text field. */
@@ -448,7 +472,26 @@ window.__ModuleLoader__.load({
       return parts.join(' · ')
     }
 
-    /** The session card: whether a login is held, until when, and available cars. */
+    /** Format Gemini subscription expiry and remaining-time badge. */
+    function planDisplay(t, plan, now) {
+      if (plan.isLongTerm === true) return { text: t('planLongTerm'), badge: undefined, tone: 'active' }
+      if (typeof plan.expireTime === 'string' && plan.expireTime.length > 0) {
+        const ms = Date.parse(plan.expireTime.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})$/, '$1T$2'))
+        if (!Number.isFinite(ms)) {
+          return { text: plan.expireTime, badge: plan.active === false ? t('planExpired') : undefined, tone: plan.active === false ? 'error' : undefined }
+        }
+        const text = new Date(ms).toLocaleString()
+        const diff = ms - now
+        if (diff <= 0 || plan.active === false) return { text, badge: t('planExpired'), tone: 'error' }
+        if (diff < 3_600_000) return { text, badge: t('planLeftSoon'), tone: 'warn' }
+        if (diff < 86_400_000) return { text, badge: t('planLeftHours').replace('{n}', String(Math.floor(diff / 3_600_000))), tone: 'warn' }
+        const days = Math.floor(diff / 86_400_000)
+        return { text, badge: t('planLeftDays').replace('{n}', String(days)), tone: days <= 3 ? 'warn' : 'active' }
+      }
+      return { text: t('planUnsubscribed'), badge: undefined, tone: 'error' }
+    }
+
+    /** The session card: whether a login is held, until when, plan expiry, and available cars. */
     function SessionCard({ t, state, cars, carsLoading, switchingCar, carsErrorText, carsNotice, disabled, onLoadCars, onSelectCar }) {
       const session = state?.session
       // A held session that has already passed its expiry is not live, whatever
@@ -456,6 +499,8 @@ window.__ModuleLoader__.load({
       const live = session?.live === true && !(typeof session.expires === 'number' && session.expires <= Date.now())
       const configured = state?.configured === true
       const now = Date.now()
+      const plan = state?.plan
+      const planView = plan === undefined ? undefined : planDisplay(t, plan, now)
       return h('div', { className: 'gmw-card' },
         h('div', { className: 'gmw-cardHead' },
           h('div', { className: 'gmw-cardTitle' }, t('sessionTitle')),
@@ -464,20 +509,33 @@ window.__ModuleLoader__.load({
             live ? t('sessionBadgeLive') : t('sessionBadgeIdle'),
           ),
         ),
-        live
+        live ? null : h('p', { className: 'gmw-intro' }, t('sessionNone')),
+        live || planView !== undefined
           ? h('dl', { className: 'gmw-facts' },
-              h('div', { className: 'gmw-fact' },
-                h('dt', { className: 'gmw-factLabel' }, t('sessionCar')),
-                h('dd', { className: 'gmw-factVal' }, h('code', { className: 'gmw-code' }, session.car ?? '—')),
-              ),
-              typeof session.expires === 'number'
+              live
+                ? h('div', { className: 'gmw-fact' },
+                    h('dt', { className: 'gmw-factLabel' }, t('sessionCar')),
+                    h('dd', { className: 'gmw-factVal' }, h('code', { className: 'gmw-code' }, session.car ?? '—')),
+                  )
+                : null,
+              live && typeof session.expires === 'number'
                 ? h('div', { className: 'gmw-fact' },
                     h('dt', { className: 'gmw-factLabel' }, t('sessionExpires')),
                     h('dd', { className: 'gmw-factVal' }, new Date(session.expires).toLocaleString()),
                   )
                 : null,
+              planView !== undefined
+                ? h('div', { className: 'gmw-fact' },
+                    h('dt', { className: 'gmw-factLabel' }, t('planExpires')),
+                    h('dd', { className: 'gmw-factVal gmw-planVal' },
+                      plan.tier ? h('span', { className: 'gmw-carTag' }, plan.tier) : null,
+                      h('span', null, planView.text),
+                      planView.badge ? h('span', { className: 'gmw-carTag', 'data-tone': planView.tone }, planView.badge) : null,
+                    ),
+                  )
+                : null,
             )
-          : h('p', { className: 'gmw-intro' }, t('sessionNone')),
+          : null,
         h('p', { className: 'gmw-hint' }, t('sessionHint')),
         configured
           ? h('div', { className: 'gmw-carsSection' },
@@ -560,9 +618,11 @@ window.__ModuleLoader__.load({
       const busyRef = React.useRef(false)
       const switchingCarRef = React.useRef(false)
       const carsLoadedRef = React.useRef(false)
+      const planLoadedRef = React.useRef(false)
       const dirtyRef = React.useRef(false)
       const loadRef = React.useRef(undefined)
       const carsLoadRef = React.useRef(undefined)
+      const planLoadRef = React.useRef(undefined)
       const aliveRef = React.useRef(true)
 
       /** Put the Host's answer on the page. */
@@ -605,6 +665,19 @@ window.__ModuleLoader__.load({
         }
       }, [adopt])
 
+      /** Fetch Gemini subscription expiry silently when not already populated. */
+      const loadPlan = React.useCallback(async () => {
+        planLoadRef.current?.abort()
+        const controller = new AbortController()
+        planLoadRef.current = controller
+        const body = await callHost({ op: 'plan' }, controller.signal)
+        if (!aliveRef.current || body.error === 'cancelled') return
+        if (body.ok === true) {
+          adopt(body, true)
+          planLoadedRef.current = true
+        }
+      }, [adopt])
+
       /** Re-read the Host's view of this machine. */
       const load = React.useCallback(async (preserveDirty = false) => {
         loadRef.current?.abort()
@@ -621,8 +694,10 @@ window.__ModuleLoader__.load({
         const live = body.session?.live === true && !(typeof body.session?.expires === 'number' && body.session.expires <= Date.now())
         if (body.configured === true && live && !carsLoadedRef.current) {
           void loadCars()
+        } else if (body.configured === true && body.plan === undefined && !planLoadedRef.current) {
+          void loadPlan()
         }
-      }, [adopt, loadCars])
+      }, [adopt, loadCars, loadPlan])
 
       React.useEffect(() => {
         aliveRef.current = true
@@ -639,6 +714,7 @@ window.__ModuleLoader__.load({
           aliveRef.current = false
           loadRef.current?.abort()
           carsLoadRef.current?.abort()
+          planLoadRef.current?.abort()
           if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
         }
       }, [load])
@@ -835,7 +911,9 @@ window.__ModuleLoader__.load({
                   type: 'button', className: 'gmw-btn gmw-btnDanger', disabled: busy !== undefined,
                   onClick: () => void run('forget', {}, () => {
                     carsLoadRef.current?.abort()
+                    planLoadRef.current?.abort()
                     carsLoadedRef.current = false
+                    planLoadedRef.current = false
                     setCars(undefined)
                     setCarsError(undefined)
                     setCarsNotice(undefined)

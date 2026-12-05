@@ -295,6 +295,60 @@ export async function login(base, account, signal, options) {
 }
 
 /**
+ * Extract the Gemini subscription plan summary from `/frontend-api/getme` data.
+ * @param {any} data - `body.data` returned by `/frontend-api/getme`.
+ * @returns {{ expireTime: string | null, active: boolean, isLongTerm: boolean, tier: 'Ultra' | 'Pro' | null } | null}
+ */
+export function parseGeminiPlan(data) {
+  if (data === null || typeof data !== 'object') return null
+  const gemini = data.products && typeof data.products === 'object' ? data.products.gemini : undefined
+  const clean = (value) => {
+    if (typeof value !== 'string') return null
+    const trimmed = value.trim()
+    return trimmed.length > 0 && trimmed !== '未订阅' ? trimmed : null
+  }
+  const expireTime = clean(gemini?.expireTime) ?? clean(data.geminiExpireTime) ?? clean(gemini?.queueEndTime)
+  const isLongTerm = gemini?.isLongTerm === true
+  let active = typeof gemini?.active === 'boolean' ? gemini.active : undefined
+  if (active === undefined) {
+    if (isLongTerm) active = true
+    else if (expireTime !== null) {
+      const ms = Date.parse(expireTime.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})$/, '$1T$2'))
+      active = Number.isFinite(ms) ? ms > Date.now() : true
+    } else active = false
+  }
+  const tier = data.isGeminiUltra === true || gemini?.isMax === true
+    ? 'Ultra'
+    : (data.isGeminiPro === true || gemini?.isPlus === true ? 'Pro' : null)
+  return { expireTime, active, isLongTerm, tier }
+}
+
+/**
+ * Read the authenticated account profile from `/frontend-api/getme`.
+ * @param {string} base - site origin.
+ * @param {string[]} cookies - the cookie jar.
+ * @param {AbortSignal} [signal] - cancellation.
+ * @param {{ tries?: number, fetch?: typeof fetch }} [options] - request options.
+ * @returns {Promise<ReturnType<typeof parseGeminiPlan>>} parsed Gemini plan summary.
+ */
+export async function getProfile(base, cookies, signal, options) {
+  const response = await request(`${base}/frontend-api/getme`, {
+    method: 'GET',
+    signal,
+    headers: { 'user-agent': UA, cookie: cookieHeader(cookies) },
+  }, requestOptions(options))
+  const body = await jsonOf(response, 'profile')
+  if (body?.code !== undefined && body.code !== 1 && body.code !== 200) {
+    const detail = String(body?.msg ?? body?.message ?? '')
+    if (body.code === 401 || body.code === 403 || /login|auth|unauthoriz|token|session|登录|认证|凭证/i.test(detail)) {
+      throw new GeminiWebError(`profile unauthorized: ${detail || `code ${body.code}`}`, CODES.AUTH)
+    }
+    throw new GeminiWebError(`profile failed: ${detail || `code ${body.code}`}`, CODES.SERVER)
+  }
+  return parseGeminiPlan(body?.data)
+}
+
+/**
  * List the account's cars (model instances), each with its quota reading.
  * @param {string} base - site origin.
  * @param {string[]} cookies - the cookie jar.
@@ -1413,11 +1467,12 @@ export function levelOf(effort) {
  */
 export function createSiteClient(fetchImpl) {
   if (fetchImpl === undefined) {
-    return { login, listCars, enterCar, pageTokens, uploadImage, streamTurn, downloadMedia }
+    return { login, getProfile, listCars, enterCar, pageTokens, uploadImage, streamTurn, downloadMedia }
   }
   const withFetch = (options) => ({ ...options, fetch: fetchImpl })
   return {
     login: (base, account, signal, options) => login(base, account, signal, withFetch(options)),
+    getProfile: (base, cookies, signal, options) => getProfile(base, cookies, signal, withFetch(options)),
     listCars: (base, cookies, signal, options) => listCars(base, cookies, signal, withFetch(options)),
     enterCar: (base, cookies, carId, carType, signal, options) => enterCar(base, cookies, carId, carType, signal, withFetch(options)),
     pageTokens: (base, cookies, signal, options) => pageTokens(base, cookies, signal, withFetch(options)),

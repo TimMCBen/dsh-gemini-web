@@ -36,6 +36,7 @@ import {
   MAX_REQUEST_BYTES,
   modeOf,
   pageTokens,
+  parseGeminiPlan,
   resolveMediaUrl,
   sniffMediaType,
   usableCars,
@@ -3412,6 +3413,56 @@ await check('switch_car enforces per-turn switch limit and auxiliary calls do no
   })) {}
   assert.ok(!auxPrompts[0].includes('"name":"attach_media"'))
   assert.ok(!auxPrompts[0].includes('"name":"switch_car"'))
+})
+
+console.log('subscription plan expiry')
+
+await check('parseGeminiPlan extracts expiry, tier, long-term, and unsubscribed states', async () => {
+  assert.deepEqual(parseGeminiPlan({
+    geminiExpireTime: '2026-12-10 22:54:36',
+    isGeminiPro: true,
+    isGeminiUltra: false,
+    products: { gemini: { active: true, expireTime: '2026-12-10 22:54:36', isLongTerm: false, isPlus: true } },
+  }), { expireTime: '2026-12-10 22:54:36', active: true, isLongTerm: false, tier: 'Pro' })
+  assert.deepEqual(parseGeminiPlan({
+    geminiExpireTime: '未订阅',
+    products: { gemini: { active: false, expireTime: '', isLongTerm: false } },
+  }), { expireTime: null, active: false, isLongTerm: false, tier: null })
+  assert.deepEqual(parseGeminiPlan({
+    isGeminiUltra: true,
+    products: { gemini: { active: true, expireTime: '', isLongTerm: true } },
+  }), { expireTime: null, active: true, isLongTerm: true, tier: 'Ultra' })
+})
+
+await check('getPlanInfo caches plan, reuses login cookies, and retries on AUTH', async () => {
+  let logins = 0
+  let profileCalls = 0
+  const account = { base: 'https://gemini.example.test', userToken: 'u', password: 'p', carType: 'gemini', language: 'zh-CN' }
+  const manager = new SessionManager({
+    readAccount: async () => account,
+    writeSnapshot: async () => {},
+    site: {
+      login: async () => { logins++; return [`sid=s${logins}`] },
+      getProfile: async (_base, cookies) => {
+        profileCalls++
+        if (cookies[0] === 'sid=stale') throw new GeminiWebError('expired', CODES.AUTH)
+        return { expireTime: '2026-12-10 22:54:36', active: true, isLongTerm: false, tier: 'Pro' }
+      },
+      listCars: async () => [],
+      enterCar: async () => [],
+      pageTokens: async () => ({ tokens: { at: 'a', fsid: 'f', bl: 'b' }, cookies: [] }),
+    },
+  })
+  manager.authCookies = ['sid=stale']
+  manager.authAt = Date.now()
+  const plan = await manager.getPlanInfo()
+  assert.equal(plan.expireTime, '2026-12-10 22:54:36')
+  assert.equal(logins, 1)
+  assert.equal(profileCalls, 2)
+  // Cached read does not hit the site again.
+  const cached = await manager.getPlanInfo()
+  assert.equal(cached, plan)
+  assert.equal(profileCalls, 2)
 })
 
 console.log(`\n${checks} checks passed`)

@@ -59,6 +59,9 @@ export const QUOTA_CAR_TTL_MS = 60 * 60 * 1000
  */
 export const TRANSIENT_CAR_TTL_MS = 2 * 60 * 1000
 
+/** How long a fetched subscription plan summary is cached in memory. */
+const PLAN_TTL_MS = 5 * 60 * 1000
+
 /**
  * Build a diagnostic message when the site itself reports zero usable cars.
  * @param {any[]} cars - raw car list returned by the site.
@@ -166,6 +169,10 @@ export class SessionManager {
     this.controller = new AbortController()
     /** Cars recently found dead, with when, so a rebuild skips them. */
     this.rejectedCars = new Map()
+    /** Cached Gemini subscription plan summary from `/frontend-api/getme`. */
+    this.plan = undefined
+    /** Timestamp when {@link plan} was fetched. */
+    this.planAt = 0
   }
 
   /** Whether a held session is still young enough to trust. */
@@ -178,6 +185,11 @@ export class SessionManager {
     const session = this.current
     if (session === undefined) return { live: false }
     return { live: this.live, car: session.carId, since: session.at, expires: session.at + SESSION_TTL_MS }
+  }
+
+  /** Cached Gemini subscription plan summary, when fetched. */
+  planStatus() {
+    return this.plan
   }
 
   /**
@@ -208,6 +220,8 @@ export class SessionManager {
     if (dropAuth) {
       this.authCookies = undefined
       this.authAt = 0
+      this.plan = undefined
+      this.planAt = 0
     }
     // An in-flight build is left to finish: its commit is fenced by generation,
     // and clearing the single-flight slot here would start a second login beside
@@ -254,6 +268,8 @@ export class SessionManager {
       this.carId = undefined
       this.authCookies = undefined
       this.authAt = 0
+      this.plan = undefined
+      this.planAt = 0
       this.discardStored = true
       this.rejectedCars.clear()
     }
@@ -326,6 +342,45 @@ export class SessionManager {
   }
 
   /**
+   * Fetch and cache the account's Gemini subscription plan summary.
+   * @param {AbortSignal} [signal] - optional cancellation signal.
+   * @param {{ force?: boolean }} [options] - bypass the in-memory cache when true.
+   * @returns {Promise<{ expireTime: string | null, active: boolean, isLongTerm: boolean, tier: 'Ultra' | 'Pro' | null } | null>}
+   */
+  async getPlanInfo(signal, { force = false } = {}) {
+    const account = await this.options.readAccount()
+    if (account === undefined
+      || account.base.length === 0
+      || account.userToken.length === 0
+      || account.password.length === 0) {
+      throw new GeminiWebError('no site account is configured; enter the site address, user name and password in Settings → Gemini-Web', CODES.CONFIG)
+    }
+    if (typeof this.site.getProfile !== 'function') return null
+    const key = [account.base, account.userToken, account.password, account.carType].join('\u0000')
+    if (!force && this.accountKey === key && this.plan !== undefined && Date.now() - this.planAt < PLAN_TTL_MS) {
+      return this.plan
+    }
+    let { cookies, fresh } = await this._authCookiesFor(account, signal)
+    let plan
+    try {
+      plan = await this.site.getProfile(account.base, cookies, signal, { tries: 2 })
+    } catch (error) {
+      if (fresh || error?.code !== CODES.AUTH || signal?.aborted) throw error
+      this.authCookies = undefined
+      this.authAt = 0
+      cookies = await this.site.login(account.base, account, signal)
+      this.authCookies = cookies
+      this.authAt = Date.now()
+      plan = await this.site.getProfile(account.base, cookies, signal, { tries: 2 })
+    }
+    if (plan !== null) {
+      this.plan = plan
+      this.planAt = Date.now()
+    }
+    return plan
+  }
+
+  /**
    * Manually switch the active session to a specific car.
    *
    * Does not lock out automatic car switching on later turn failures, and leaves
@@ -378,6 +433,8 @@ export class SessionManager {
     this.accountKey = undefined
     this.authCookies = undefined
     this.authAt = 0
+    this.plan = undefined
+    this.planAt = 0
     this.rejectedCars.clear()
   }
 
@@ -432,6 +489,8 @@ export class SessionManager {
       this.carId = undefined
       this.authCookies = undefined
       this.authAt = 0
+      this.plan = undefined
+      this.planAt = 0
       this.discardStored = true
       this.rejectedCars.clear()
     }

@@ -517,6 +517,15 @@ await check('listCars and selectCar validate inputs and block GET mutations', as
   assert.equal(getResp.status, 405)
 })
 
+await check('plan op requires a configured account', async () => {
+  const credentials = fakeCredentials()
+  const { ctx, routes } = fakeContext({ credentials, webServer: {} })
+  apply(ctx)
+  const unconfigured = await callRoute(routes[0], 'POST', { op: 'plan' })
+  assert.equal(unconfigured.body.ok, false)
+  assert.equal(unconfigured.body.error, 'not-configured')
+})
+
 console.log(`\n${checks} checks passed`)
 
 globalThis.fetch = realFetch

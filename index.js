@@ -264,7 +264,7 @@ function snapshotMatches(snapshot, document) {
  * @param {{ live: boolean, car?: string, since?: number, expires?: number }} session - the live session state.
  * @returns {Record<string, unknown>} the redacted state.
  */
-function publicState(document, session) {
+function publicState(document, session, plan) {
   return {
     base: document.base,
     userToken: document.userToken,
@@ -274,6 +274,7 @@ function publicState(document, session) {
     contextWindow: document.contextWindow,
     maxTokens: document.maxTokens,
     session,
+    ...plan === undefined ? {} : { plan },
   }
 }
 
@@ -540,10 +541,21 @@ export function apply(ctx, config) {
    * Rebuild the site session within one page request's deadline.
    * @returns {Promise<void>} resolves once a session is held.
    */
+  const opSignal = () => AbortSignal.any([lifecycle.signal, AbortSignal.timeout(LOGIN_DEADLINE_MS)])
+
   const reconnect = () => sessions.rebuild({
     force: true,
-    signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(LOGIN_DEADLINE_MS)]),
+    signal: opSignal(),
   })
+
+  /** Best-effort plan refresh: a mirror without `/frontend-api/getme` must not break account operations. */
+  const refreshPlan = async (signal, force = false) => {
+    try {
+      await sessions.getPlanInfo(signal, { force })
+    } catch {
+      // Ignore plan lookup failures here; the page simply omits the plan row.
+    }
+  }
 
   /**
    * The page's operations. `read` is a mount read; `save` writes the account;
@@ -553,7 +565,20 @@ export function apply(ctx, config) {
     async read() {
       const document = await readAccount()
       if (document === undefined) return { ok: false, error: 'no-credentials' }
-      return { ok: true, ...publicState(document, sessions.status()) }
+      return { ok: true, ...publicState(document, sessions.status(), sessions.planStatus()) }
+    },
+    async plan(input) {
+      const current = await readAccount()
+      if (current === undefined) return { ok: false, error: 'no-credentials' }
+      if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
+        return { ok: false, error: 'not-configured' }
+      }
+      try {
+        await sessions.getPlanInfo(opSignal(), { force: input?.force === true })
+        return { ok: true, ...publicState(current, sessions.status(), sessions.planStatus()) }
+      } catch (error) {
+        return { ok: false, error: 'plan-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
+      }
     },
     async save(input) {
       // Normalizing inside the write path keeps the read and the write atomic: a
@@ -573,9 +598,10 @@ export function apply(ctx, config) {
       adapter?.clearThreads()
       try {
         await reconnect()
-        return { ok: true, ...publicState(doc, sessions.status()) }
+        await refreshPlan(opSignal(), true)
+        return { ok: true, ...publicState(doc, sessions.status(), sessions.planStatus()) }
       } catch (error) {
-        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(doc, sessions.status()) }
+        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(doc, sessions.status(), sessions.planStatus()) }
       }
     },
     async saveLimits(input) {
@@ -587,7 +613,7 @@ export function apply(ctx, config) {
       if (outcome?.error !== undefined) return { ok: false, error: outcome.error, field: outcome.field }
       const doc = written ?? (await readAccount()) ?? readDocument(undefined, defaults)
       ctx.emit?.('llm/models-updated', PROVIDER)
-      return { ok: true, ...publicState(doc, sessions.status()) }
+      return { ok: true, ...publicState(doc, sessions.status(), sessions.planStatus()) }
     },
     async forget() {
       const written = await updateAccount((current) => ({
@@ -604,7 +630,7 @@ export function apply(ctx, config) {
       sessions.invalidate('account cleared', undefined, { dropAuth: true })
       adapter?.clearThreads()
       ctx.emit?.('llm/models-updated', PROVIDER)
-      return { ok: true, ...publicState(doc, sessions.status()) }
+      return { ok: true, ...publicState(doc, sessions.status(), sessions.planStatus()) }
     },
     async test() {
       const current = await readAccount()
@@ -617,9 +643,10 @@ export function apply(ctx, config) {
       adapter?.clearThreads()
       try {
         await reconnect()
-        return { ok: true, ...publicState(current, sessions.status()) }
+        await refreshPlan(opSignal(), true)
+        return { ok: true, ...publicState(current, sessions.status(), sessions.planStatus()) }
       } catch (error) {
-        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status()) }
+        return { ok: false, error: 'login-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
       }
     },
     async listCars() {
@@ -628,13 +655,15 @@ export function apply(ctx, config) {
       if (current.base.length === 0 || current.userToken.length === 0 || current.password.length === 0) {
         return { ok: false, error: 'not-configured' }
       }
+      const signal = opSignal()
       try {
-        const cars = await sessions.listAvailableCars(
-          AbortSignal.any([lifecycle.signal, AbortSignal.timeout(LOGIN_DEADLINE_MS)]),
-        )
-        return { ok: true, cars, ...publicState(current, sessions.status()) }
+        const [cars] = await Promise.all([
+          sessions.listAvailableCars(signal),
+          refreshPlan(signal, true),
+        ])
+        return { ok: true, cars, ...publicState(current, sessions.status(), sessions.planStatus()) }
       } catch (error) {
-        return { ok: false, error: 'cars-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status()) }
+        return { ok: false, error: 'cars-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
       }
     },
     async selectCar(input) {
@@ -646,13 +675,10 @@ export function apply(ctx, config) {
       const carId = typeof input?.carId === 'string' ? input.carId.trim() : ''
       if (carId.length === 0) return { ok: false, error: 'car-required' }
       try {
-        await sessions.selectCar(
-          carId,
-          AbortSignal.any([lifecycle.signal, AbortSignal.timeout(LOGIN_DEADLINE_MS)]),
-        )
-        return { ok: true, ...publicState(current, sessions.status()) }
+        await sessions.selectCar(carId, opSignal())
+        return { ok: true, ...publicState(current, sessions.status(), sessions.planStatus()) }
       } catch (error) {
-        return { ok: false, error: 'car-switch-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status()) }
+        return { ok: false, error: 'car-switch-failed', message: error?.message ?? 'unknown', ...publicState(current, sessions.status(), sessions.planStatus()) }
       }
     },
   }
