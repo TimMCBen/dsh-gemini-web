@@ -641,7 +641,7 @@ function looksLikeBrokenEnvelope(text) {
  * @param {readonly { name: string }[] | undefined} tools - the offered tools.
  * @returns {{ id: string, name: string, arguments: string }[] | undefined} the calls.
  */
-function toolCallsOf(text, tools, { allowTail = true } = {}) {
+function toolCallsOf(text, tools, { allowTail = true, base } = {}) {
   if (!Array.isArray(tools) || tools.length === 0) return undefined
   const offered = new Set(tools.map((tool) => tool.name).filter(Boolean))
   const trimmed = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/, '').trim()
@@ -664,7 +664,7 @@ function toolCallsOf(text, tools, { allowTail = true } = {}) {
     for (let index = 0; index < list.length; index++) {
       const call = list[index]
       if (!call || !offered.has(call.name)) continue
-      const args = argumentsOf(call.arguments)
+      const args = argumentsOf(call.arguments, base)
       if (args === undefined) {
         invalidArgs = true
         break
@@ -735,32 +735,92 @@ function unwrapAutoLinks(text) {
   return out
 }
 
-/** Recursively sanitize auto-linkified URLs inside tool call argument values. */
-function sanitizeArguments(value) {
-  if (typeof value === 'string') return unwrapAutoLinks(value)
-  if (Array.isArray(value)) { const cleaned = []; for (const item of value) cleaned.push(sanitizeArguments(item)); return cleaned }
+/** Whether a decoded `search?q=` value is a local file reference rather than a web query. */
+function looksLikeLocalPath(raw) {
+  const value = raw.trim()
+  if (value.length === 0 || /[\r\n]/.test(value)) return false
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) return false
+  const hashIdx = value.indexOf('#')
+  const pathPart = hashIdx >= 0 ? value.slice(0, hashIdx) : value
+  const hashPart = hashIdx >= 0 ? value.slice(hashIdx) : ''
+  if (pathPart.length === 0 || pathPart.includes('?')) return false
+  const firstSeg = pathPart.split(/[\\/]/)[0]
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|gov|edu|cn|co|uk|de|jp|fr|ru|info|biz|me|tv|cc|xyz)$/i.test(firstSeg)) {
+    return false
+  }
+  if (/^#L\d+(?:-L?\d+)?$/i.test(hashPart)) return true
+  if (/^[a-z]:[\\/]/i.test(pathPart)) return true
+  if (/[\\/]/.test(pathPart)) {
+    if (!/\s/.test(pathPart)) return true
+    return /^(?:\.\.?[\\/]|[\\/])/.test(pathPart) || /\.[a-z0-9]{1,10}$/i.test(pathPart)
+  }
+  return /^[a-z0-9._-]+\.[a-z0-9]{1,10}$/i.test(pathPart)
+}
+
+/**
+ * Restore local file Markdown links that Gemini-Web (and reverse proxies)
+ * rewrite into `.../search?q=<encoded-path>` web URLs.
+ * @param {string} text - answer prose or tool argument string.
+ * @param {string} [base] - active site origin, used to recognize proxy search paths.
+ * @returns {string} text with local file links restored.
+ */
+export function restoreLocalLinks(text, base) {
+  if (typeof text !== 'string' || !text.includes('](') || !text.includes('/search?')) return text
+  let baseOrigin = ''
+  if (typeof base === 'string' && base.length > 0) {
+    try { baseOrigin = new URL(base).origin } catch {}
+  }
+  return text.replace(/\]\((?:<(https?:\/\/[^<>\s]+)>|(https?:\/\/[^\s<>()]+))\)/g, (match, angleUrl, bareUrl) => {
+    const rawUrl = angleUrl ?? bareUrl
+    let parsed
+    try { parsed = new URL(rawUrl) } catch { return match }
+    const host = parsed.hostname.toLowerCase()
+    const isGoogleSearch = /^(?:www\.)?google\.com$/.test(host) && parsed.pathname === '/search'
+    const isProxySearch = baseOrigin.length > 0 && parsed.origin === baseOrigin && parsed.pathname.endsWith('/search')
+    if (!isGoogleSearch && !isProxySearch) return match
+    const { searchParams } = parsed
+    const q = searchParams.get('q')
+    if (!q || !looksLikeLocalPath(q)) return match
+    const needsAngles = angleUrl !== undefined || /[\s()]/.test(q)
+    return needsAngles ? `](<${q}>)` : `](${q})`
+  })
+}
+
+/** Hold back an unclosed Markdown link destination at the end of a streamed chunk. */
+function trimIncompleteLink(text) {
+  const open = text.lastIndexOf('](')
+  if (open === -1) return text
+  const tail = text.slice(open + 2)
+  if (tail.includes(')') || tail.includes('\n') || tail.length >= 512) return text
+  return text.slice(0, open)
+}
+
+/** Recursively sanitize auto-linkified URLs and rewritten local links inside tool call arguments. */
+function sanitizeArguments(value, base) {
+  if (typeof value === 'string') return restoreLocalLinks(unwrapAutoLinks(value), base)
+  if (Array.isArray(value)) { const cleaned = []; for (const item of value) cleaned.push(sanitizeArguments(item, base)); return cleaned }
   if (value !== null && typeof value === 'object') {
     const cleaned = {}
-    for (const [k, v] of Object.entries(value)) cleaned[k] = sanitizeArguments(v)
+    for (const [k, v] of Object.entries(value)) cleaned[k] = sanitizeArguments(v, base)
     return cleaned
   }
   return value
 }
 
 /** A call's arguments as the JSON object string the runtime expects, or undefined if malformed. */
-function argumentsOf(value) {
+function argumentsOf(value, base) {
   if (value === undefined) return JSON.stringify({})
   if (typeof value === 'string') {
     // Some models serialize the arguments object into a string; a second
     // stringify would hand the tool a quoted blob instead of an object.
     const parsed = parseLooseJson(value)
     if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return JSON.stringify(sanitizeArguments(parsed))
+      return JSON.stringify(sanitizeArguments(parsed, base))
     }
     return undefined
   }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
-  return JSON.stringify(sanitizeArguments(value))
+  return JSON.stringify(sanitizeArguments(value, base))
 }
 
 /**
@@ -1128,26 +1188,29 @@ export class GeminiWebAdapter {
         push({ type: 'reasoning-delta', index: reasoningIndex, text: steps.slice(reasoningText.length) })
         reasoningText = steps
       }
+      const safeText = trimIncompleteLink(restoreLocalLinks(update.text, session?.base))
       if (!holding) {
-        if (update.text.length > textSent) {
+        if (safeText.length > textSent) {
           if (!textStarted) {
             textStarted = true
             textIndex = nextIndex++
             push({ type: 'block-start', index: textIndex, blockType: 'text' })
           }
-          push({ type: 'text-delta', index: textIndex, text: update.text.slice(textSent) })
-          textSent = update.text.length
+          push({ type: 'text-delta', index: textIndex, text: safeText.slice(textSent) })
+          textSent = safeText.length
         }
         return
       }
       if (update.text.length < HOLD_BACK) return
       if ((hasTools && mayBeEnvelope(update.text)) || isApology(update.text)) return
       holding = false
-      textStarted = true
-      textIndex = nextIndex++
-      push({ type: 'block-start', index: textIndex, blockType: 'text' })
-      push({ type: 'text-delta', index: textIndex, text: update.text })
-      textSent = update.text.length
+      if (safeText.length > 0) {
+        textStarted = true
+        textIndex = nextIndex++
+        push({ type: 'block-start', index: textIndex, blockType: 'text' })
+        push({ type: 'text-delta', index: textIndex, text: safeText })
+        textSent = safeText.length
+      }
     }
 
     /** Upload this request's images for the current session, once per session. */
@@ -1377,12 +1440,13 @@ export class GeminiWebAdapter {
 
     // A tool envelope is not prose, so it must be recognized before the held-back
     // tail is emitted — emitting first would stream the JSON as the answer.
-    const calls = toolCallsOf(result.text, options.tools, { allowTail: !textStarted || textSent <= 200 })
+    const calls = toolCallsOf(result.text, options.tools, { allowTail: !textStarted || textSent <= 200, base: session.base })
     const hasMedia = Array.isArray(result.media) && result.media.length > 0
     if (calls === undefined && !textStarted && !hasMedia && hasTools && looksLikeBrokenEnvelope(result.text)) {
       throw new GeminiWebError('malformed or truncated tool_calls envelope', CODES.MALFORMED, { retryable: true })
     }
-    let answer = calls === undefined ? result.text : ''
+    const restoredText = restoreLocalLinks(result.text, session.base)
+    let answer = calls === undefined ? restoredText : ''
     let presentCall
     if (calls === undefined && hasMedia) {
       const { saved, failed } = await saveGeneratedMedia({
@@ -1425,7 +1489,7 @@ export class GeminiWebAdapter {
 
     let reason = { kind: 'stop' }
     const emittedCalls = calls ?? (presentCall === undefined ? undefined : [presentCall])
-    const emittedText = textStarted ? (calls === undefined ? answer : result.text.slice(0, textSent)) : ''
+    const emittedText = textStarted ? (calls === undefined ? answer : restoredText.slice(0, textSent)) : ''
     if (emittedCalls === undefined) {
       if (textStarted) {
         yield { type: 'block-end', index: textIndex, block: { type: 'text', text: emittedText } }

@@ -9,7 +9,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GeminiWebAdapter } from './src/adapter.mjs'
+import { GeminiWebAdapter, restoreLocalLinks } from './src/adapter.mjs'
 import { CODES, GeminiWebError } from './src/failure.mjs'
 import {
   buildPresentToolCall,
@@ -2869,6 +2869,99 @@ await check('adapter uploads user-referenced local video and DSH file handle alo
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+console.log('local link restoration')
+
+await check('restoreLocalLinks unwraps proxy and google search-rewritten file paths while preserving web links', () => {
+  const proxy = 'https://' + 'proxy.example'
+  const proxySearch = proxy + '/gemini/official/search?q='
+  const googleSearch = 'https://' + 'www.' + 'google.com/search?q='
+  const input = [
+    `[adapter.mjs:214–217](<${proxySearch}src/adapter.mjs%23L214-L217>)`,
+    `[test.mjs:978](${googleSearch}test.mjs%23L978)`,
+    `[win](<${proxySearch}C%3A%5CUsers%5Cdev%5Capp.ts%23L10>)`,
+    `[spaced](${proxySearch}docs/my%20guide.md)`,
+    `[query](${googleSearch}how+to+fix+json+parse+error)`,
+    `[domain](<${proxySearch}gs.jurieo.com/gemini/official>)`,
+    `[docs](${proxy}/docs/intro)`,
+  ].join(' | ')
+  const out = restoreLocalLinks(input, proxy)
+  const link = (label, dest) => `[${label}](${dest})`
+  assert.equal(out, [
+    link('adapter.mjs:214–217', '<src/adapter.mjs#L214-L217>'),
+    link('test.mjs:978', 'test.mjs#L978'),
+    link('win', '<C:\\Users\\dev\\app.ts#L10>'),
+    link('spaced', '<docs/my guide.md>'),
+    link('query', `${googleSearch}how+to+fix+json+parse+error`),
+    link('domain', `<${proxySearch}gs.jurieo.com/gemini/official>`),
+    link('docs', `${proxy}/docs/intro`),
+  ].join(' | '))
+})
+
+await check('adapter holds back incomplete streamed links and restores local links in prose and tool calls', async () => {
+  const proxy = 'https://' + 'proxy.example'
+  const search = proxy + '/gemini/official/search?q='
+  const prefix = 'Here is a long enough opening sentence before the link: [adapter.mjs:10]'
+  const part1 = `${prefix}(<${search}src/adap`
+  const part2 = `${prefix}(<${search}src/adapter.mjs%23L10>) done.`
+  const site = {
+    streamTurn: async (_session, _payload, onGrow) => {
+      onGrow?.({ steps: [], text: part1, media: [] })
+      onGrow?.({ steps: [], text: part2, media: [] })
+      return { text: part2, steps: [], conv: 'c1', resp: 'r1', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: proxy, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {},
+      invalidate() {},
+      rebuild: async () => ({ base: proxy, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.generate({
+    model: 'gemini-neon',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'check link' }] }],
+  })) chunks.push(chunk)
+  const deltas = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text)
+  assert.ok(deltas.every((d) => !d.includes('/search?q=')), 'no rewritten search URL leaked in any text-delta')
+  const expected = `${prefix}(<src/adapter.mjs#L10>) done.`
+  assert.equal(deltas.join(''), expected)
+  const endBlock = chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')
+  assert.equal(endBlock?.block?.text, expected)
+
+  const toolAnswer = JSON.stringify({
+    tool_calls: [{ name: 'write', arguments: { file_path: 'note.txt', content: `See [a](<${search}src/a.mjs%23L5>)` } }],
+  })
+  const toolSite = {
+    streamTurn: async () => ({ text: toolAnswer, steps: [], conv: 'c2', resp: 'r2', media: [] }),
+  }
+  const toolAdapter = new GeminiWebAdapter({
+    site: toolSite,
+    sessions: {
+      ensure: async () => ({ base: proxy, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {},
+      invalidate() {},
+      rebuild: async () => ({ base: proxy, cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const toolChunks = []
+  for await (const chunk of toolAdapter.generate({
+    model: 'gemini-neon',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'write' }] }],
+    tools: [{ name: 'write' }],
+  })) toolChunks.push(chunk)
+  const call = toolChunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.equal(JSON.parse(call.block.arguments).content, 'See [a]' + '(<src/a.mjs#L5>)')
 })
 
 console.log(`\n${checks} checks passed`)
