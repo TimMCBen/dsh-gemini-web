@@ -199,11 +199,30 @@ const MAX_PRESENT_FILES = 4
 /** Prefix for synthetic `present` tool calls emitted for generated media. */
 export const PRESENT_CALL_ID_PREFIX = 'call_gemini_media_'
 
-/** Matches DSH's `working-directory:current` system-prompt line. */
-const RE_SYSTEM_CWD = /Current working directory:\s*("((?:\\.|[^"\\])*)")\./
+/** Matches DSH's `working-directory:current` line in system prompt or `<system-reminder>` messages. */
+const RE_SYSTEM_CWD = /Current working directory:\s*("((?:\\.|[^"\\])*)")\./g
 
 /** Matches DSH's committed working-directory change notices in messages. */
 const RE_CHANGE_CWD = /The working directory (?:changed from "(?:\\.|[^"\\])*" to |is now )("((?:\\.|[^"\\])*)")\./g
+
+/** Return the last valid absolute working directory matched by `patterns` in `text`, or undefined. */
+function lastCwdIn(text, patterns) {
+  if (typeof text !== 'string' || !text.includes('working directory')) return undefined
+  let best
+  let bestIndex = -1
+  for (const re of patterns) {
+    re.lastIndex = 0
+    for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+      if (m.index < bestIndex) continue
+      const parsed = parseJsonString(m[1])
+      if (parsed !== undefined && isAbsolute(parsed)) {
+        best = parsed
+        bestIndex = m.index
+      }
+    }
+  }
+  return best
+}
 
 /** Parse a JSON-encoded string literal safely. */
 function parseJsonString(literal) {
@@ -234,29 +253,24 @@ function messageText(message) {
  * @returns {{ cwd: string, isWorkspace: boolean }} resolved directory and whether it belongs to the workspace.
  */
 export function workingDirectoryOf(system, messages, fallbackDir) {
-  // 1. Check newest-to-oldest messages for committed working-directory changes.
+  // 1. Check newest-to-oldest messages for committed cd notices or `<system-reminder>` cwd lines.
+  // Ignore assistant prose, and restrict `Current working directory:` to `<system-reminder>` user wrappers
+  // so tool file reads or pasted logs cannot hijack the workspace path.
   if (Array.isArray(messages)) {
     for (let i = messages.length - 1; i >= 0; i--) {
-      const text = messageText(messages[i])
-      if (!text.includes('working directory')) continue
-      let last
-      RE_CHANGE_CWD.lastIndex = 0
-      for (let m = RE_CHANGE_CWD.exec(text); m !== null; m = RE_CHANGE_CWD.exec(text)) {
-        const parsed = parseJsonString(m[1])
-        if (parsed !== undefined && isAbsolute(parsed)) last = parsed
-      }
-      if (last !== undefined) return { cwd: last, isWorkspace: true }
+      const message = messages[i]
+      if (message?.role === 'assistant') continue
+      const text = messageText(message)
+      const isReminder = message?.role === 'user' && text.trimStart().startsWith('<system-reminder>')
+      const patterns = isReminder ? [RE_CHANGE_CWD, RE_SYSTEM_CWD] : [RE_CHANGE_CWD]
+      const found = lastCwdIn(text, patterns)
+      if (found !== undefined) return { cwd: found, isWorkspace: true }
     }
   }
 
   // 2. Check the system prompt's `Current working directory: "...".` line.
-  if (typeof system === 'string' && system.length > 0) {
-    const match = RE_SYSTEM_CWD.exec(system)
-    if (match !== null) {
-      const parsed = parseJsonString(match[1])
-      if (parsed !== undefined && isAbsolute(parsed)) return { cwd: parsed, isWorkspace: true }
-    }
-  }
+  const fromSystem = lastCwdIn(system, [RE_CHANGE_CWD, RE_SYSTEM_CWD])
+  if (fromSystem !== undefined) return { cwd: fromSystem, isWorkspace: true }
 
   // 3. Fallback directory or OS temp.
   if (typeof fallbackDir === 'string' && fallbackDir.length > 0 && isAbsolute(fallbackDir)) {

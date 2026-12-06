@@ -787,16 +787,14 @@ function unwrapAutoLinks(text) {
     const label = text.slice(open + 1, mid)
     if (/^https?:\/\/\S+$/.test(label)) {
       const hrefStart = mid + 2
-      const exact = `${label})`
-      const alt = label.endsWith('/') ? `${label.slice(0, -1)})` : `${label}/)`
-      if (text.startsWith(exact, hrefStart)) {
+      const bareExact = `${label})`
+      const bareAlt = label.endsWith('/') ? `${label.slice(0, -1)})` : `${label}/)`
+      const angleExact = `<${label}>)`
+      const angleAlt = label.endsWith('/') ? `<${label.slice(0, -1)}>)` : `<${label}/>)`
+      const matched = [bareExact, bareAlt, angleExact, angleAlt].find((cand) => text.startsWith(cand, hrefStart))
+      if (matched !== undefined) {
         out += text.slice(cursor, open) + label
-        cursor = hrefStart + exact.length
-        continue
-      }
-      if (text.startsWith(alt, hrefStart)) {
-        out += text.slice(cursor, open) + label
-        cursor = hrefStart + alt.length
+        cursor = hrefStart + matched.length
         continue
       }
     }
@@ -817,21 +815,13 @@ function parentDomainOf(hostname) {
   return parts.length >= 3 && multiTld ? parts.slice(-3).join('.') : tail2
 }
 
-/** Extract the Markdown link label immediately before `](` at `offset`, without regex backtracking. */
+/** Extract the Markdown link label immediately before `](` at `offset`, handling nested `[...]` labels. */
 function linkLabelBefore(text, offset, prefix = '') {
   const start = Math.max(0, offset - 160)
-  const slice = text.slice(start, offset)
-  const nl = slice.lastIndexOf('\n')
-  const local = nl >= 0 ? slice.slice(nl + 1) : slice
-  const open = local.lastIndexOf('[')
-  if (open >= 0) return local.slice(open + 1)
-  if (start === 0 && nl === -1 && prefix.length > 0) {
-    const pNl = prefix.lastIndexOf('\n')
-    const pLocal = pNl >= 0 ? prefix.slice(pNl + 1) : prefix
-    const pOpen = pLocal.lastIndexOf('[')
-    if (pOpen >= 0) return pLocal.slice(pOpen + 1) + local
-  }
-  return ''
+  const slice = text.slice(start, offset + 1)
+  const combined = start === 0 && prefix.length > 0 ? prefix + slice : slice
+  const open = matchingBracketStart(combined, combined.length - 1)
+  return open >= 0 ? combined.slice(open + 1, combined.length - 1) : ''
 }
 
 /** Cached filesystem existence check for a candidate workspace path. */
@@ -847,6 +837,8 @@ function pathExistsInCwd(cwd, pathPart, existsCache) {
 
 const EXTENSIONLESS_FILENAMES = new Set(['Makefile', 'Dockerfile', 'LICENSE', 'README', 'CHANGELOG', 'Gemfile', 'Procfile', 'Justfile', 'Rakefile'])
 
+const DOTFILE_RE = /^\.[a-z][a-z0-9._-]*$/i
+
 /** Whether a decoded `search?q=` value is a local file reference rather than a web query. */
 function looksLikeLocalPath(raw, { cwd, existsCache, hasAngles = false, label = '' } = {}) {
   const value = raw.trim()
@@ -857,90 +849,182 @@ function looksLikeLocalPath(raw, { cwd, existsCache, hasAngles = false, label = 
   const pathPart = hashIdx >= 0 ? value.slice(0, hashIdx) : value
   const hashPart = hashIdx >= 0 ? value.slice(hashIdx) : ''
   if (pathPart.length === 0 || pathPart.includes('?')) return false
-  const firstSeg = pathPart.split(/[\\/]/)[0]
+  const segments = pathPart.split(/[\\/]/)
+  const firstSeg = segments[0]
+  const lastSeg = segments[segments.length - 1]
   if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|gov|edu|cn|co|uk|de|jp|fr|ru|info|biz|me|tv|cc|xyz)$/i.test(firstSeg)) {
     return false
   }
-  // Tier 1: unambiguous file-reference syntax (line anchors, drive/relative/root prefixes, multi-segment file with non-numeric ext).
+  // Tier 1: unambiguous file-reference syntax (line anchors, drive/relative/root prefixes, multi-segment file/dotfile/known filename).
   if (/^#L\d+(?:-L?\d+)?$/i.test(hashPart)) return true
   if (/^[a-z]:[\\/]/i.test(pathPart)) return true
   if (/^(?:\.\.?[\\/]|\/|~\/)/.test(pathPart)) return true
-  if (/[\\/]/.test(pathPart)) {
-    const extMatch = pathPart.match(/\.([a-z0-9]{1,10})$/i)
+  if (segments.length > 1 && lastSeg.length > 0) {
+    const extMatch = lastSeg.match(/\.([a-z0-9]{1,10})$/i)
     if (extMatch && !/^\d+$/.test(extMatch[1])) return true
+    if (DOTFILE_RE.test(lastSeg) || EXTENSIONLESS_FILENAMES.has(lastSeg)) return true
   }
   // Reject explicit web-search labels before looser workspace/angle-bracket tiers.
   if (/\b(?:google|search)\b|搜索|检索/i.test(label)) return false
   // Tier 2: verified against the actual workspace directory (cached per turn).
   if (cwd) {
-    const hasSep = /[\\/]/.test(pathPart)
+    const hasSep = segments.length > 1
     const hasDot = pathPart.includes('.')
-    if (hasSep || hasDot || hasAngles || EXTENSIONLESS_FILENAMES.has(pathPart)) {
-      return pathExistsInCwd(cwd, pathPart, existsCache)
+    if ((hasSep || hasDot || hasAngles || EXTENSIONLESS_FILENAMES.has(pathPart)) && pathExistsInCwd(cwd, pathPart, existsCache)) {
+      return true
     }
+    // Angle-bracketed dotfiles (e.g. `<.gitignore>`) are unambiguous file refs even before creation.
+    if (hasAngles && DOTFILE_RE.test(pathPart)) return true
     return false
   }
-  // Tier 3: without a workspace cwd, restore single filenames only when explicitly angle-bracketed.
+  // Tier 3: without a workspace cwd, restore single filenames (including dotfiles) only when explicitly angle-bracketed.
   if (hasAngles) {
-    const extMatch = pathPart.match(/^[a-z0-9._-]+\.([a-z][a-z0-9]{0,9})$/i)
-    if (extMatch) return true
+    if (/^[a-z0-9._-]+\.[a-z][a-z0-9]{0,9}$/i.test(pathPart) || DOTFILE_RE.test(pathPart) || EXTENSIONLESS_FILENAMES.has(pathPart)) {
+      return true
+    }
   }
   return false
 }
 
+/** Literal placeholder Gemini-Web's server-side URL filter substitutes for ccTLD-like filenames (`.md`, `.py`, etc.). */
+const INVALID_URL_TOKEN = '[invalid URL]'
+
+/** Matches a single-line Markdown link whose label contains `[invalid URL]`. */
+const RE_INVALID_URL_LINK = /\[((?:[^\[\]\r\n]|\[invalid URL\])*\[invalid URL\](?:[^\[\]\r\n]|\[invalid URL\])*)\]\((?:<([^<>\r\n]+)>|([^\s<>()\r\n]+))\)/g
+
+/**
+ * Repair Markdown link labels corrupted by Gemini-Web's `[invalid URL]` filter
+ * using the link's own local file target (e.g. `[[invalid URL]](<a/state.md>)` -> `[state.md](<a/state.md>)`,
+ * `[check_[invalid URL]](<a/check_prose.py>)` -> `[check_prose.py](<a/check_prose.py>)`).
+ */
+function restoreInvalidUrlLabels(text) {
+  if (!text.includes(INVALID_URL_TOKEN) || !text.includes('](')) return text
+  return text.replace(RE_INVALID_URL_LINK, (match, label, angleDest, bareDest) => {
+    const dest = angleDest ?? bareDest
+    // Skip external web URLs; allow local relative/absolute/Windows drive paths.
+    if (/^[a-z][a-z0-9+.-]*:/i.test(dest) && !/^[a-z]:[\\/]/i.test(dest)) return match
+    const pathPart = dest.split('#')[0].replace(/[\\/]+$/, '')
+    const rawBase = pathPart.split(/[\\/]/).pop() ?? ''
+    if (rawBase.length === 0) return match
+    let base = rawBase
+    if (/%[0-9a-f]{2}/i.test(rawBase)) {
+      try { base = decodeURIComponent(rawBase) } catch {}
+    }
+    const idx = label.indexOf(INVALID_URL_TOKEN)
+    if (idx === -1 || label.lastIndexOf(INVALID_URL_TOKEN) !== idx) return match
+    const before = label.slice(0, idx)
+    const after = label.slice(idx + INVALID_URL_TOKEN.length)
+    const tailMatch = before.match(/([a-z0-9._-]+)$/i)
+    const namePrefix = tailMatch ? tailMatch[1] : ''
+    const leadPrefix = tailMatch ? before.slice(0, before.length - namePrefix.length) : before
+    const restoredLabel = namePrefix.length > 0 && base.toLowerCase().startsWith(namePrefix.toLowerCase())
+      ? `${leadPrefix}${base}${after}`
+      : `${before}${base}${after}`
+    const formattedDest = angleDest !== undefined ? `<${angleDest}>` : bareDest
+    return `[${restoredLabel}](${formattedDest})`
+  })
+}
+
 /**
  * Restore local file Markdown links that Gemini-Web (and reverse proxies)
- * rewrite into `.../search?q=<encoded-path>` web URLs.
+ * rewrite into `.../search?q=<encoded-path>` web URLs, and repair local link
+ * labels redacted to `[invalid URL]`.
  * @param {string} text - answer prose or tool argument string.
  * @param {string | { base?: string, cwd?: string, existsCache?: Map<string, boolean>, prefix?: string }} [baseOrOpts]
  * @returns {string} text with local file links restored.
  */
 export function restoreLocalLinks(text, baseOrOpts) {
-  if (typeof text !== 'string' || !text.includes('](') || !text.includes('/search?')) return text
-  const opts = typeof baseOrOpts === 'string' ? { base: baseOrOpts } : (baseOrOpts ?? {})
-  let baseOrigin = ''
-  let baseParent = ''
-  if (typeof opts.base === 'string' && opts.base.length > 0) {
-    try {
-      const parsedBase = new URL(opts.base)
-      baseOrigin = parsedBase.origin
-      baseParent = parentDomainOf(parsedBase.hostname)
-    } catch {}
-  }
-  return text.replace(/\]\((?:<(https?:\/\/[^<>\s]+)>|(https?:\/\/[^\s<>()]+))\)/g, (match, angleUrl, bareUrl, offset, full) => {
-    const rawUrl = angleUrl ?? bareUrl
-    let parsed
-    try { parsed = new URL(rawUrl) } catch { return match }
-    const host = parsed.hostname.toLowerCase()
-    const isGoogleSearch = /^(?:www\.)?google\.com$/.test(host) && parsed.pathname === '/search'
-    const isProxySearch = parsed.pathname.endsWith('/search') && (
-      (baseOrigin.length > 0 && parsed.origin === baseOrigin)
-      || (baseParent.length > 0 && parentDomainOf(host) === baseParent)
-      || /^\/gemini\/.+\/search$/i.test(parsed.pathname)
-    )
-    if (!isGoogleSearch && !isProxySearch) return match
-    const { searchParams } = parsed
-    let q = ''
-    for (const [k, v] of searchParams) {
-      if (k !== 'q') return match
-      q = v
+  if (typeof text !== 'string' || !text.includes('](')) return text
+  const hasSearch = text.includes('/search?')
+  const hasInvalidLabel = text.includes(INVALID_URL_TOKEN)
+  if (!hasSearch && !hasInvalidLabel) return text
+  let out = text
+  if (hasSearch) {
+    const opts = typeof baseOrOpts === 'string' ? { base: baseOrOpts } : (baseOrOpts ?? {})
+    let baseOrigin = ''
+    let baseParent = ''
+    if (typeof opts.base === 'string' && opts.base.length > 0) {
+      try {
+        const parsedBase = new URL(opts.base)
+        baseOrigin = parsedBase.origin
+        baseParent = parentDomainOf(parsedBase.hostname)
+      } catch {}
     }
-    if (!q) return match
-    const label = linkLabelBefore(full, offset, opts.prefix)
-    if (!looksLikeLocalPath(q, { cwd: opts.cwd, existsCache: opts.existsCache, hasAngles: angleUrl !== undefined, label })) return match
-    const needsAngles = angleUrl !== undefined || /[\s()]/.test(q)
-    return needsAngles ? `](<${q}>)` : `](${q})`
-  })
+    out = out.replace(/\]\((?:<(https?:\/\/[^<>\s]+)>|(https?:\/\/[^\s<>()]+))\)/g, (match, angleUrl, bareUrl, offset, full) => {
+      const rawUrl = angleUrl ?? bareUrl
+      let parsed
+      try { parsed = new URL(rawUrl) } catch { return match }
+      const host = parsed.hostname.toLowerCase()
+      const isGoogleSearch = /^(?:www\.)?google\.com$/.test(host) && parsed.pathname === '/search'
+      const isProxySearch = parsed.pathname.endsWith('/search') && (
+        (baseOrigin.length > 0 && parsed.origin === baseOrigin)
+        || (baseParent.length > 0 && parentDomainOf(host) === baseParent)
+        || /^\/gemini\/.+\/search$/i.test(parsed.pathname)
+      )
+      if (!isGoogleSearch && !isProxySearch) return match
+      const { searchParams } = parsed
+      let q = ''
+      let paramCount = 0
+      for (const [k, v] of searchParams) {
+        if (k !== 'q' || ++paramCount > 1) return match
+        q = v
+      }
+      if (!q) return match
+      if (parsed.hash && !q.includes('#')) q += parsed.hash
+      const label = linkLabelBefore(full, offset, opts.prefix)
+      if (!looksLikeLocalPath(q, { cwd: opts.cwd, existsCache: opts.existsCache, hasAngles: angleUrl !== undefined, label })) return match
+      const needsAngles = angleUrl !== undefined || /[\s()]/.test(q)
+      return needsAngles ? `](<${q}>)` : `](${q})`
+    })
+  }
+  return hasInvalidLabel ? restoreInvalidUrlLabels(out) : out
 }
 
-/** Hold back an unclosed Markdown link destination (or trailing `]`) at the end of a streamed chunk. */
+/** Find the opening `[` index on the current line that matches the `]` at `closeIdx`, or -1. */
+function matchingBracketStart(text, closeIdx) {
+  const lineStart = text.lastIndexOf('\n', closeIdx) + 1
+  const stack = []
+  for (let i = lineStart; i <= closeIdx; i++) {
+    if (text[i] === '[') stack.push(i)
+    else if (text[i] === ']') {
+      const start = stack.pop()
+      if (i === closeIdx) return start ?? -1
+    }
+  }
+  return -1
+}
+
+/** Hold back an unclosed Markdown link (or incomplete `[...]` label) at the end of a streamed chunk. */
 function trimIncompleteLink(text) {
-  if (text.endsWith(']')) return text.slice(0, -1)
   const open = text.lastIndexOf('](')
-  if (open === -1) return text
-  const tail = text.slice(open + 2)
-  if (tail.includes(')') || tail.includes('\n') || tail.length >= 512) return text
-  return text.slice(0, open)
+  if (open !== -1) {
+    const tail = text.slice(open + 2)
+    if (!tail.includes(')') && !tail.includes('\n') && tail.length < 512) {
+      const labelStart = matchingBracketStart(text, open)
+      if (labelStart !== -1 && text.slice(labelStart, open).includes(INVALID_URL_TOKEN)) {
+        return text.slice(0, labelStart)
+      }
+      return text.slice(0, open)
+    }
+  }
+  const lineStart = text.lastIndexOf('\n') + 1
+  const stack = []
+  let lastClosedStart = -1
+  for (let i = lineStart; i < text.length; i++) {
+    if (text[i] === '[') stack.push(i)
+    else if (text[i] === ']' && stack.length > 0) lastClosedStart = stack.pop()
+  }
+  const holdIdx = stack.find((idx) => text.length - idx < 160)
+  if (holdIdx !== undefined) {
+    return text.slice(0, holdIdx)
+  }
+  if (text.endsWith(']')) {
+    if (lastClosedStart !== -1 && text.length - lastClosedStart < 160 && text.slice(lastClosedStart).includes(INVALID_URL_TOKEN)) {
+      return text.slice(0, lastClosedStart)
+    }
+    return text.slice(0, -1)
+  }
+  return text
 }
 
 /** Recursively sanitize auto-linkified URLs and rewritten local links inside tool call arguments. */

@@ -1523,6 +1523,15 @@ await check('workingDirectoryOf resolves system prompt, message cd updates, and 
   ]
   assert.deepEqual(workingDirectoryOf(system, messages), { cwd: msgDir, isWorkspace: true })
 
+  const reminderDir = join(tmpdir(), 'dsh-reminder-dir')
+  const fakeDir = join(tmpdir(), 'dsh-fake-dir')
+  const reminderOnly = [
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nCurrent working directory: ' + JSON.stringify(reminderDir) + '.\n</system-reminder>' }] },
+    { role: 'tool', content: [{ type: 'text', text: 'Current working directory: ' + JSON.stringify(fakeDir) + '.' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'The working directory is now ' + JSON.stringify(fakeDir) + '.' }] },
+  ]
+  assert.deepEqual(workingDirectoryOf(undefined, reminderOnly), { cwd: reminderDir, isWorkspace: true })
+
   const fallback = workingDirectoryOf(undefined, [])
   assert.equal(fallback.isWorkspace, false)
   assert.ok(fallback.cwd.includes('dsh-gemini-web-media'))
@@ -2155,14 +2164,14 @@ await check('auto-linkified bare URLs in tool_calls arguments are unwrapped with
   const envelope = JSON.stringify({
     tool_calls: [
       { name: 'read_page', arguments: { url: `[${gh}](${gh})` } },
-      { name: 'web_fetch', arguments: JSON.stringify({ url: `[${ex}](${ex}/)`, nested: [`[${wiki}](${wiki})`, md] }) },
+      { name: 'web_fetch', arguments: JSON.stringify({ url: `[${ex}](${ex}/)`, angle: `[${ex}](<${ex}>)`, nested: [`[${wiki}](${wiki})`, md] }) },
     ],
   })
   const chunks = await framesOf([[frameWith(envelope)]], { tools: [{ name: 'read_page' }, { name: 'web_fetch' }] })
   const calls = chunks.filter((c) => c.type === 'block-end' && c.block?.type === 'tool-call').map((c) => c.block)
   assert.equal(calls.length, 2)
   assert.deepEqual(JSON.parse(calls[0].arguments), { url: gh })
-  assert.deepEqual(JSON.parse(calls[1].arguments), { url: ex, nested: [wiki, md] })
+  assert.deepEqual(JSON.parse(calls[1].arguments), { url: ex, angle: ex, nested: [wiki, md] })
 })
 
 console.log('native-like context continuity, usage metering & overflow')
@@ -3164,6 +3173,133 @@ await check('adapter incremental streaming holds trailing bracket and reconciles
   assert.equal(deltas.join(''), expected)
   const endBlock = chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')
   assert.equal(endBlock?.block?.text, expected)
+})
+
+await check('restoreLocalLinks handles dotfiles and repairs [invalid URL] local link labels across streaming chunks', async () => {
+  const proxySearch = 'https://' + 'gs.' + 'proxy.example/gemini/official/search?q='
+  const link = (label, dest) => `[${label}](${dest})`
+  const input = [
+    link('.gitignore', `<${proxySearch}.gitignore>`),
+    link('[invalid URL]', '<skills/research-pipeline/references/state.md>'),
+    link('check_[invalid URL]', '<skills/research-writing/scripts/check_prose.py>'),
+    link('scripts/[invalid URL]:12–20', '<skills/research-search/scripts/paginate.py#L12-L20>'),
+    link('[invalid URL]', `<${proxySearch}scripts/install.py>`),
+    link('[invalid URL]', 'https://' + 'example.' + 'com/page.md'),
+  ].join(' | ')
+  assert.equal(restoreLocalLinks(input), [
+    link('.gitignore', '<.gitignore>'),
+    link('state' + '.md', '<skills/research-pipeline/references/state.md>'),
+    link('check_prose' + '.py', '<skills/research-writing/scripts/check_prose.py>'),
+    link('scripts/paginate' + '.py:12–20', '<skills/research-search/scripts/paginate.py#L12-L20>'),
+    link('install' + '.py', '<scripts/install.py>'),
+    link('[invalid URL]', 'https://' + 'example.' + 'com/page.md'),
+  ].join(' | '))
+
+  const lead = 'Here is a long enough opening sentence before the links: '
+  const p1 = `${lead}[check_`
+  const p2 = `${p1}[invalid URL]]`
+  const p3 = `${p2}(<skills/research-writing/scripts/check_prose.py>) and [[invalid URL]`
+  const p4 = `${p3}](<skills/research-pipeline/references/state.md>) done.`
+  const site = {
+    streamTurn: async (_session, _payload, onGrow) => {
+      for (const text of [p1, p2, p3, p4]) onGrow?.({ steps: [], text, media: [] })
+      return { text: p4, steps: [], conv: 'c4', resp: 'r4', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://' + 'chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {},
+      invalidate() {},
+      rebuild: async () => ({ base: 'https://' + 'chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.generate({
+    model: 'gemini-neon',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'check invalid url labels' }] }],
+  })) chunks.push(chunk)
+  const deltas = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text)
+  assert.ok(deltas.every((d) => !d.includes('[invalid URL]')), 'no [invalid URL] leaked in streamed link labels')
+  const expected = `${lead}${link('check_prose' + '.py', '<skills/research-writing/scripts/check_prose.py>')} and ${link('state' + '.md', '<skills/research-pipeline/references/state.md>')} done.`
+  assert.equal(deltas.join(''), expected)
+  const endBlock = chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')
+  assert.equal(endBlock?.block?.text, expected)
+})
+
+await check('restoreLocalLinks handles edge cases: long dotfiles, unencoded #L, nested search labels, prefixed invalid URLs, and stray bracket streaming', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gemini-link-edges-'))
+  try {
+    await writeFile(join(dir, 'package.json'), '{}')
+    const proxySearch = 'https://' + 'gs.' + 'proxy.example/gemini/official/search?q='
+    const googleSearch = 'https://' + 'www.' + 'google.com/search?q='
+    const link = (label, dest) => `[${label}](${dest})`
+    const input = [
+      link('.gitignore', `<${proxySearch}.gitignore>`),
+      link('.env.local', `<${proxySearch}.env.local>`),
+      link('config/.dockerignore', `${proxySearch}config/.dockerignore`),
+      link('docker/Dockerfile', `${proxySearch}docker/Dockerfile`),
+      link('adapter:10', `${proxySearch}src/adapter.mjs#L10-L20`),
+      link('dup-q', `${googleSearch}package.json&q=other.json`),
+      link('Search [invalid URL]', `${googleSearch}package.json`),
+      link('修复 check_[invalid URL]', '<skills/research-writing/scripts/check_prose.py>'),
+      link('`check_[invalid URL]`', '<skills/research-writing/scripts/check_prose.py>'),
+      link('[invalid URL]', '<docs/my%20guide.md>'),
+      link('[invalid URL] vs [invalid URL]', '<scripts/install.py>'),
+    ].join(' | ')
+    const out = restoreLocalLinks(input, { base: 'https://' + 'chat.proxy.example', cwd: dir })
+    assert.equal(out, [
+      link('.gitignore', '<.gitignore>'),
+      link('.env.local', '<.env.local>'),
+      link('config/.dockerignore', 'config/.dockerignore'),
+      link('docker/Dockerfile', 'docker/Dockerfile'),
+      link('adapter:10', 'src/adapter.mjs#L10-L20'),
+      link('dup-q', `${googleSearch}package.json&q=other.json`),
+      link('Search [invalid URL]', `${googleSearch}package.json`),
+      link('修复 check_prose' + '.py', '<skills/research-writing/scripts/check_prose.py>'),
+      link('`check_prose' + '.py`', '<skills/research-writing/scripts/check_prose.py>'),
+      link('my guide' + '.md', '<docs/my%20guide.md>'),
+      link('[invalid URL] vs [invalid URL]', '<scripts/install.py>'),
+    ].join(' | '))
+
+    // A stray unclosed `[` >160 chars earlier on the same line must not bypass holdback for a trailing `[invalid URL]` link.
+    const strayPrefix = 'prefix [unclosed ' + 'x'.repeat(175) + ' '
+    const s1 = `${strayPrefix}[check_[invalid URL]`
+    const s2 = `${s1}](<skills/research-writing/scripts/check_prose.py>) end.`
+    const site = {
+      streamTurn: async (_session, _payload, onGrow) => {
+        onGrow?.({ steps: [], text: s1, media: [] })
+        onGrow?.({ steps: [], text: s2, media: [] })
+        return { text: s2, steps: [], conv: 'c5', resp: 'r5', media: [] }
+      },
+    }
+    const adapter = new GeminiWebAdapter({
+      site,
+      sessions: {
+        ensure: async () => ({ base: 'https://' + 'chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+        warm() {},
+        invalidate() {},
+        rebuild: async () => ({ base: 'https://' + 'chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+        discardCar() {},
+      },
+      readAccount: async () => ({}),
+      readImage: async () => undefined,
+    })
+    const chunks = []
+    for await (const chunk of adapter.generate({
+      model: 'gemini-neon',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'check stray bracket' }] }],
+    })) chunks.push(chunk)
+    const deltas = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text)
+    assert.ok(deltas.every((d) => !d.includes('[invalid URL]')), 'stray earlier [ did not leak [invalid URL]')
+    assert.equal(deltas.join(''), `${strayPrefix}${link('check_prose' + '.py', '<skills/research-writing/scripts/check_prose.py>')} end.`)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 console.log('gemini-web private virtual tools (attach_media & switch_car)')
