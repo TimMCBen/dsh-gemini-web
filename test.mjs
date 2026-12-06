@@ -3552,81 +3552,8 @@ await check('tool preamble instructs forward slashes in Markdown file links whil
   for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m2, tools })) {}
   assert.equal(prompts.length, 2)
   assert.ok(prompts[0].includes('forward slashes (/) even for Windows paths'), 'turn 1 preamble includes forward-slash link rule')
-  assert.ok(!prompts[0].includes('live interface to the harness'), 'turn 1 omits goal/task cue when none are offered')
   assert.ok(prompts[1].startsWith('To call a tool, reply with ONLY'), 'turn 2 keeps compact protocol reminder')
   assert.ok(!prompts[1].includes('forward slashes'), 'turn 2 omits forward-slash link rule')
-  assert.ok(!prompts[1].includes('goal and task tools'), 'turn 2 omits goal/task cue')
-})
-
-await check('tool preamble reinforces goal and task tool awareness only when offered', async () => {
-  const prompts = []
-  const site = {
-    streamTurn: async (_session, payload) => {
-      prompts.push(String(payload?.inner?.[0]?.[0] ?? ''))
-      return { text: 'reply long enough to settle cleanly without holding back', steps: [], conv: 'c2', resp: `r${prompts.length}`, media: [] }
-    },
-  }
-  const adapter = new GeminiWebAdapter({
-    site,
-    sessions: {
-      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
-      warm() {},
-      invalidate() {},
-      rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
-      discardCar() {},
-    },
-    readAccount: async () => ({}),
-    readImage: async () => undefined,
-  })
-  const tools = [{ name: 'read' }, { name: 'create_goal' }, { name: 'todo_write' }]
-  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'start a project' }] }]
-  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m1, tools })) {}
-  const m2 = [
-    ...m1,
-    { role: 'assistant', content: [{ type: 'text', text: 'reply long enough to settle cleanly without holding back' }] },
-    { role: 'user', content: [{ type: 'text', text: 'continue' }] },
-  ]
-  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m2, tools })) {}
-  assert.equal(prompts.length, 2)
-  assert.ok(prompts[0].includes('live interface to the harness'), 'turn 1 preamble frames goal/task tools as live harness state')
-  assert.ok(!prompts[0].includes('team collaboration tools'), 'turn 1 omits team cue when Agent Teams is not enabled')
-  assert.ok(!prompts[1].includes('goal and task tools'), 'turn 2 threaded reminder stays protocol-only')
-  assert.ok(!prompts[1].includes('team-collaboration'), 'turn 2 threaded reminder omits team cue')
-})
-
-await check('tool preamble reinforces Agent Teams collaboration awareness when team task tools are offered', async () => {
-  const prompts = []
-  const site = {
-    streamTurn: async (_session, payload) => {
-      prompts.push(String(payload?.inner?.[0]?.[0] ?? ''))
-      return { text: 'reply long enough to settle cleanly without holding back', steps: [], conv: 'c3', resp: `r${prompts.length}`, media: [] }
-    },
-  }
-  const adapter = new GeminiWebAdapter({
-    site,
-    sessions: {
-      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
-      warm() {},
-      invalidate() {},
-      rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
-      discardCar() {},
-    },
-    readAccount: async () => ({}),
-    readImage: async () => undefined,
-  })
-  const tools = [{ name: 'read' }, { name: 'create_goal' }, { name: 'team_task_list' }, { name: 'send_message' }]
-  const m1 = [{ role: 'user', content: [{ type: 'text', text: 'coordinate work' }] }]
-  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m1, tools })) {}
-  const m2 = [
-    ...m1,
-    { role: 'assistant', content: [{ type: 'text', text: 'reply long enough to settle cleanly without holding back' }] },
-    { role: 'user', content: [{ type: 'text', text: 'next step' }] },
-  ]
-  for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m2, tools })) {}
-  assert.equal(prompts.length, 2)
-  assert.ok(prompts[0].includes('live interface to the harness'), 'turn 1 preamble includes goal/task cue')
-  assert.ok(prompts[0].includes('team collaboration tools available'), 'turn 1 preamble includes Agent Teams coordination cue')
-  assert.ok(!prompts[1].includes('team-collaboration'), 'turn 2 threaded reminder stays protocol-only')
 })
 
 console.log(`\n${checks} checks passed`)

@@ -160,28 +160,6 @@ function mayBeEnvelope(text) {
 /** Compact reminder sent on threaded turns instead of repeating the full head. */
 const THREADED_TOOLS_REMINDER = 'To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.'
 
-/** Matches goal-setting and task-tracking tools offered by the harness. */
-const PLANNING_TOOL_RE = /(?:^|_)(?:goals?|todos?|tasks?)(?:$|_)/i
-
-/** Matches Agent Teams shared task board tools offered when team collaboration is enabled. */
-const TEAM_TOOL_RE = /(?:^|_)team_task(?:$|_)/i
-
-/** Principle-level cue framing goal/task tools as live harness state rather than prose. */
-const PLANNING_TOOLS_GUIDANCE = 'Treat these tools as your live interface to the harness, not only for reading, editing, or running commands: the offered goal and task tools are how the session persists objectives, drives continuation, and reflects progress—use them naturally as the work warrants rather than only narrating goals or plans in prose.'
-
-/** Principle-level cue framing Agent Teams tools as the live collaboration layer. */
-const TEAM_TOOLS_GUIDANCE = 'With team collaboration tools available, treat the shared task board and agent-messaging tools as your live coordination layer—use them naturally to divide parallel work, track shared tasks, and message teammates rather than working solo by default or assuming teammates notice prose or board updates on their own.'
-
-/** Whether the offered toolset includes goal-setting or task-tracking tools. */
-function hasPlanningTools(tools) {
-  return Array.isArray(tools) && tools.some((tool) => typeof tool?.name === 'string' && PLANNING_TOOL_RE.test(tool.name))
-}
-
-/** Whether the offered toolset includes Agent Teams collaboration tools. */
-function hasTeamTools(tools) {
-  return Array.isArray(tools) && tools.some((tool) => typeof tool?.name === 'string' && TEAM_TOOL_RE.test(tool.name))
-}
-
 /** One-shot corrective prompt when the model emits an unparseable or truncated tool_calls envelope. */
 const MALFORMED_ENVELOPE_RETRY_PROMPT = 'Your previous tool_calls JSON was malformed or truncated and could not be parsed. Reply again with ONLY a valid, complete {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n; if a command has complex nested quotes, simplify it or write a script file first.'
 
@@ -294,8 +272,6 @@ function toolsPreamble(tools) {
     '{"tool_calls":[{"name":"<tool name>","arguments":{...}}]}',
     'You may batch multiple independent calls in one tool_calls array. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n inside JSON string values.',
     'If no tool is needed, answer normally in prose. Never mix prose with the JSON envelope.',
-    ...hasPlanningTools(tools) ? [PLANNING_TOOLS_GUIDANCE] : [],
-    ...hasTeamTools(tools) ? [TEAM_TOOLS_GUIDANCE] : [],
     'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., C:/Users/name/.dir/file) so backslashes before punctuation like \\. are not stripped.',
   ].join('\n')
 }
