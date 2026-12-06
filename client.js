@@ -8,7 +8,7 @@
 // reports the session it got. A page that merely stored values would let a typo
 // survive until the first chat turn, where the error arrives far from its cause.
 window.__ModuleLoader__.load({
-  id: 'dsh-gemini-web',
+  id: '@dawn2766/dsh-gemini-web',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
      * name in `package.json` and in `cordis.patch.yml`; the config page then lands
      * on this bundle's own card in the Plugins panel.
      */
-    const PACKAGE_NAME = 'dsh-gemini-web'
+    const PACKAGE_NAME = '@dawn2766/dsh-gemini-web'
     /** Value for the injected style's data attribute. */
     const SECTION_ID = PACKAGE_NAME
 

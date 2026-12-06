@@ -294,7 +294,7 @@ console.log('module shape')
 
 await check('the module loads and declares the shell dependencies it needs', async () => {
   const { module, id } = loadClient()
-  assert.equal(id, 'dsh-gemini-web')
+  assert.equal(id, '@dawn2766/dsh-gemini-web')
   assert.ok(module.inject.includes('slots'))
   assert.ok(module.inject.includes('locale'))
 })
@@ -308,7 +308,7 @@ await check('it registers its config page on its own plugin card', async () => {
   const slot = mounted.registered.find((entry) => entry.name === 'plugins.bundle.config')
   assert.ok(slot !== undefined)
   // The slot is keyed by package name; a wrong key renders on nothing at all.
-  assert.equal(slot.definition.key, 'dsh-gemini-web')
+  assert.equal(slot.definition.key, '@dawn2766/dsh-gemini-web')
 })
 
 await check('it adds nothing to Settings → Models', async () => {

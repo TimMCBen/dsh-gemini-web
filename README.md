@@ -11,6 +11,7 @@
 在 DSH 的「插件」页贴入任意一种形式：
 
 ```
+@dawn2766/dsh-gemini-web
 github:dawn2766/dsh-gemini-web#<commit-sha>
 https://github.com/dawn2766/dsh-gemini-web
 ```

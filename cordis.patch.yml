@@ -10,4 +10,4 @@
 # in two places and a fork installs under its own name.
 - insert:
     - id: gemini-web
-      name: dsh-gemini-web
+      name: '@dawn2766/dsh-gemini-web'
