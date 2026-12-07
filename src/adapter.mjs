@@ -860,6 +860,8 @@ const RE_GOOGLE_HOST = /^(?:www\.)?google\.com$/
 const RE_GEMINI_SEARCH_PATH = /^\/gemini\/.+\/search$/i
 const RE_NAME_PREFIX_TAIL = /([a-z0-9._-]+)$/i
 const RE_PCT_ENCODED = /%[0-9a-f]{2}/i
+const RE_HTTP_URL = /^https?:\/\/\S+$/i
+const RE_BARE_HTTP_URL = /https?:\/\/[^\s<>()"'\]]+/g
 
 let cachedBaseUrl = ''
 let cachedBaseOrigin = ''
@@ -993,13 +995,59 @@ function restoreInvalidUrlLabels(text) {
   return lastCopy === 0 ? text : out + text.slice(lastCopy)
 }
 
+/** Whether `value` is a single standalone `http(s)://` URL (not a multi-word search query). */
+function isHttpUrl(value) {
+  if (!RE_HTTP_URL.test(value)) return false
+  try {
+    const parsed = new URL(value)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0
+  } catch {
+    return false
+  }
+}
+
 /**
- * Restore local file Markdown links that Gemini-Web (and reverse proxies)
- * rewrite into `.../search?q=<encoded-path>` web URLs, and repair local link
- * labels redacted to `[invalid URL]`.
+ * Extract the single `q` target from a Google or Gemini-Web proxy `/search?q=...` URL.
+ * Returns `undefined` for non-search URLs, external search engines, or multi-parameter search queries.
+ */
+function extractSearchQuery(rawUrl, baseOrigin, baseParent) {
+  if (!rawUrl.includes('/search?')) return undefined
+  let parsed
+  try { parsed = new URL(rawUrl) } catch { return undefined }
+  const host = parsed.hostname.toLowerCase()
+  const isGoogleSearch = RE_GOOGLE_HOST.test(host) && parsed.pathname === '/search'
+  const isProxySearch = parsed.pathname.endsWith('/search') && (
+    (baseOrigin.length > 0 && parsed.origin === baseOrigin)
+    || (baseParent.length > 0 && parentDomainOf(host) === baseParent)
+    || RE_GEMINI_SEARCH_PATH.test(parsed.pathname)
+  )
+  if (!isGoogleSearch && !isProxySearch) return undefined
+  let q = ''
+  let paramCount = 0
+  let unencodedInnerQuery = false
+  for (const [k, v] of parsed.searchParams) {
+    if (paramCount === 0) {
+      if (k !== 'q') return undefined
+      q = v
+      unencodedInnerQuery = parsed.search.startsWith('?q=http') && RE_HTTP_URL.test(q) && q.includes('?')
+    } else if (!unencodedInnerQuery) {
+      return undefined
+    }
+    paramCount++
+  }
+  if (!q) return undefined
+  if (unencodedInnerQuery && paramCount > 1) q = parsed.search.slice(3)
+  if (parsed.hash && !q.includes('#')) q += parsed.hash
+  return q
+}
+
+/**
+ * Restore local file or http(s) Markdown links that Gemini-Web (and reverse proxies)
+ * rewrite into `.../search?q=<target>` web URLs, and repair local link labels
+ * redacted to `[invalid URL]`.
  * @param {string} text - answer prose or tool argument string.
  * @param {string | { base?: string, cwd?: string, existsCache?: Map<string, boolean>, prefix?: string }} [baseOrOpts]
- * @returns {string} text with local file links restored.
+ * @returns {string} text with local file and rewritten http(s) links restored.
  */
 export function restoreLocalLinks(text, baseOrOpts) {
   if (typeof text !== 'string' || !text.includes('](')) return text
@@ -1011,34 +1059,43 @@ export function restoreLocalLinks(text, baseOrOpts) {
     const opts = typeof baseOrOpts === 'string' ? { base: baseOrOpts } : (baseOrOpts ?? {})
     const { baseOrigin, baseParent } = baseOriginParentOf(opts.base)
     out = out.replace(RE_HTTP_LINK, (match, angleUrl, bareUrl, offset, full) => {
-      const rawUrl = angleUrl ?? bareUrl
-      if (!rawUrl.includes('/search?')) return match
-      let parsed
-      try { parsed = new URL(rawUrl) } catch { return match }
-      const host = parsed.hostname.toLowerCase()
-      const isGoogleSearch = RE_GOOGLE_HOST.test(host) && parsed.pathname === '/search'
-      const isProxySearch = parsed.pathname.endsWith('/search') && (
-        (baseOrigin.length > 0 && parsed.origin === baseOrigin)
-        || (baseParent.length > 0 && parentDomainOf(host) === baseParent)
-        || RE_GEMINI_SEARCH_PATH.test(parsed.pathname)
-      )
-      if (!isGoogleSearch && !isProxySearch) return match
-      const { searchParams } = parsed
-      let q = ''
-      let paramCount = 0
-      for (const [k, v] of searchParams) {
-        if (k !== 'q' || ++paramCount > 1) return match
-        q = v
-      }
-      if (!q) return match
-      if (parsed.hash && !q.includes('#')) q += parsed.hash
+      const q = extractSearchQuery(angleUrl ?? bareUrl, baseOrigin, baseParent)
+      if (q === undefined) return match
       const getLabel = () => linkLabelBefore(full, offset, opts.prefix)
-      if (!looksLikeLocalPath(q, { cwd: opts.cwd, existsCache: opts.existsCache, hasAngles: angleUrl !== undefined, getLabel })) return match
+      if (isHttpUrl(q)) {
+        const label = getLabel()
+        if (label.length > 0 && !RE_HTTP_URL.test(label) && RE_SEARCH_LABEL.test(label)) return match
+      } else if (!looksLikeLocalPath(q, { cwd: opts.cwd, existsCache: opts.existsCache, hasAngles: angleUrl !== undefined, getLabel })) {
+        return match
+      }
       const needsAngles = angleUrl !== undefined || /[\s()]/.test(q)
       return needsAngles ? `](<${q}>)` : `](${q})`
     })
   }
   return hasInvalidLabel ? restoreInvalidUrlLabels(out) : out
+}
+
+/**
+ * Unwrap bare Google/proxy `/search?q=<target>` URLs inside tool call arguments.
+ * Always unwraps `q` when it is a standalone `http(s)://` URL; when the entire
+ * argument is a single search URL, also restores local file paths.
+ */
+function unwrapBareSearchUrls(text, baseOrOpts) {
+  if (typeof text !== 'string' || !text.includes('/search?')) return text
+  const opts = typeof baseOrOpts === 'string' ? { base: baseOrOpts } : (baseOrOpts ?? {})
+  const { baseOrigin, baseParent } = baseOriginParentOf(opts.base)
+  const trimmed = text.trim()
+  if (RE_HTTP_URL.test(trimmed)) {
+    const q = extractSearchQuery(trimmed, baseOrigin, baseParent)
+    if (q !== undefined && (isHttpUrl(q) || looksLikeLocalPath(q, { cwd: opts.cwd, existsCache: opts.existsCache }))) {
+      return text.length === trimmed.length ? q : text.replace(trimmed, q)
+    }
+    return text
+  }
+  return text.replace(RE_BARE_HTTP_URL, (match) => {
+    const q = extractSearchQuery(match, baseOrigin, baseParent)
+    return q !== undefined && isHttpUrl(q) ? q : match
+  })
 }
 
 /** Find the opening `[` index on the current line that matches the `]` at `closeIdx`, or -1. */
@@ -1091,9 +1148,14 @@ function trimIncompleteLink(text) {
   return text.endsWith(']') ? text.slice(0, -1) : text
 }
 
-/** Recursively sanitize auto-linkified URLs and rewritten local links inside tool call arguments. */
+/** Recursively sanitize auto-linkified URLs and rewritten search/local links inside tool call arguments. */
 function sanitizeArguments(value, linkOpts) {
-  if (typeof value === 'string') return restoreLocalLinks(unwrapAutoLinks(value), linkOpts)
+  if (typeof value === 'string') {
+    const unwrapped = unwrapAutoLinks(value)
+    const restored = restoreLocalLinks(unwrapped, linkOpts)
+    const cleaned = restored !== unwrapped ? unwrapAutoLinks(restored) : restored
+    return unwrapBareSearchUrls(cleaned, linkOpts)
+  }
   if (Array.isArray(value)) { const cleaned = []; for (const item of value) cleaned.push(sanitizeArguments(item, linkOpts)); return cleaned }
   if (value !== null && typeof value === 'object') {
     const cleaned = {}

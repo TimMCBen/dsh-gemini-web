@@ -3325,6 +3325,63 @@ await check('restoreLocalLinks stays linear on dense [invalid URL] lines and pre
   assert.ok(elapsedMs < 200, `expected linear-time scan (<200ms), got ${elapsedMs.toFixed(1)}ms`)
 })
 
+await check('restoreLocalLinks and tool argument sanitization unwrap search-rewritten http(s) URLs without touching genuine searches', async () => {
+  const proxySearch = 'https://' + 'gs.' + 'proxy.example/gemini/official/search?q='
+  const googleSearch = 'https://' + 'www.' + 'google.com/search?q='
+  const githubSearch = 'https://' + 'github.' + 'com/search?q='
+  const apiUrl = 'https://' + 'api.' + 'github.' + 'com/repos/deepseek-ai/deepseek-harness/contents'
+  const apiQueryUrl = apiUrl + '?ref=main&per_page=100'
+  const searchCodeUrl = 'https://' + 'api.' + 'github.' + 'com/search/code?q=dsh'
+  const link = (label, dest) => `[${label}](${dest})`
+
+  const proseIn = [
+    link('Contents API', `${proxySearch}${apiUrl}`),
+    link('Paged API', `<${proxySearch}${apiQueryUrl}>`),
+    link(searchCodeUrl, `${proxySearch}${searchCodeUrl}`),
+    link('Search Google for API', `${googleSearch}${apiUrl}`),
+    link('Query with URL', `${googleSearch}${encodeURIComponent(apiUrl + ' how to use')}`),
+    link('Extra Google param', `${googleSearch}${apiUrl}&tbm=isch`),
+    link('GitHub search', `${githubSearch}${apiUrl}`),
+  ].join(' | ')
+  assert.equal(restoreLocalLinks(proseIn, 'https://' + 'chat.proxy.example'), [
+    link('Contents API', apiUrl),
+    link('Paged API', `<${apiQueryUrl}>`),
+    link(searchCodeUrl, searchCodeUrl),
+    link('Search Google for API', `${googleSearch}${apiUrl}`),
+    link('Query with URL', `${googleSearch}${encodeURIComponent(apiUrl + ' how to use')}`),
+    link('Extra Google param', `${googleSearch}${apiUrl}&tbm=isch`),
+    link('GitHub search', `${githubSearch}${apiUrl}`),
+  ].join(' | '))
+
+  const envelope = JSON.stringify({
+    tool_calls: [
+      { name: 'web_fetch', arguments: { url: `${proxySearch}${apiUrl}` } },
+      { name: 'read_page', arguments: { url: `${proxySearch}${apiQueryUrl}` } },
+      { name: 'web_fetch', arguments: { url: link(searchCodeUrl, `${proxySearch}${searchCodeUrl}`) } },
+      { name: 'web_fetch', arguments: { url: link(`${proxySearch}${apiUrl}`, `${proxySearch}${apiUrl}`) } },
+      { name: 'pwsh', arguments: { command: `curl -s ${proxySearch}${apiUrl}` } },
+      { name: 'read', arguments: { file_path: `${proxySearch}src/adapter.mjs` } },
+      { name: 'web_fetch', arguments: { url: `${googleSearch}deepseek+harness` } },
+      { name: 'web_fetch', arguments: { url: `${googleSearch}${apiUrl}&tbm=isch` } },
+      { name: 'web_fetch', arguments: { url: `${githubSearch}${apiUrl}` } },
+    ],
+  })
+  const tools = [{ name: 'web_fetch' }, { name: 'read_page' }, { name: 'pwsh' }, { name: 'read' }]
+  const chunks = await framesOf([[frameWith(envelope)]], { tools })
+  const calls = chunks.filter((c) => c.type === 'block-end' && c.block?.type === 'tool-call').map((c) => JSON.parse(c.block.arguments))
+  assert.deepEqual(calls, [
+    { url: apiUrl },
+    { url: apiQueryUrl },
+    { url: searchCodeUrl },
+    { url: apiUrl },
+    { command: `curl -s ${apiUrl}` },
+    { file_path: 'src/adapter.mjs' },
+    { url: `${googleSearch}deepseek+harness` },
+    { url: `${googleSearch}${apiUrl}&tbm=isch` },
+    { url: `${githubSearch}${apiUrl}` },
+  ])
+})
+
 console.log('gemini-web private virtual tools (attach_media & switch_car)')
 
 await check('attach_media attaches local video/audio/pdf internally on the same thread without leaking to DSH', async () => {
