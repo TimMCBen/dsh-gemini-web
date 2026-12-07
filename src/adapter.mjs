@@ -163,6 +163,9 @@ const THREADED_TOOLS_REMINDER = 'To call a tool, reply with ONLY {"tool_calls":[
 /** One-shot corrective prompt when the model emits an unparseable or truncated tool_calls envelope. */
 const MALFORMED_ENVELOPE_RETRY_PROMPT = 'Your previous tool_calls JSON was malformed or truncated and could not be parsed. Reply again with ONLY a valid, complete {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n; if a command has complex nested quotes, simplify it or write a script file first.'
 
+/** One-shot corrective prompt when upstream Gemini-Web corrupts tool_calls arguments with `[invalid URL]`. */
+const INVALID_URL_RETRY_PROMPT = 'Upstream Gemini-Web replaced a URL, domain, IP, filename, or dotted identifier in your previous tool_calls arguments with "[invalid URL]". Reply again with ONLY the corrected {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} JSON object. Inside JSON string values, escape "." as \\u002e and ":" in "http://"/"https://" as \\u003a (for example: Date\\u002enow, c\\u002epage_num, file\\u002emd, http\\u003a//127\\u002e0\\u002e0\\u002e1:7897) so JSON.parse restores the exact original text.'
+
 /**
  * Reasoning efforts the named models accept.
  *
@@ -861,7 +864,7 @@ const RE_GEMINI_SEARCH_PATH = /^\/gemini\/.+\/search$/i
 const RE_NAME_PREFIX_TAIL = /([a-z0-9._-]+)$/i
 const RE_PCT_ENCODED = /%[0-9a-f]{2}/i
 const RE_HTTP_URL = /^https?:\/\/\S+$/i
-const RE_BARE_HTTP_URL = /https?:\/\/[^\s<>()"'\]]+/g
+const RE_BARE_HTTP_URL = /https?:\/\/[^\s<>()"'\]`]+/g
 
 let cachedBaseUrl = ''
 let cachedBaseOrigin = ''
@@ -969,22 +972,39 @@ function restoreInvalidUrlLabels(text) {
       dest = text.slice(destStart, closeParen)
       if (dest.length === 0 || /[\s<>()\r\n]/.test(dest)) continue
     }
-    // Skip external web URLs; allow local relative/absolute/Windows drive paths.
-    if (RE_URI_SCHEME.test(dest) && !RE_WIN_DRIVE.test(dest)) continue
-    const hashIdx = dest.indexOf('#')
-    const pathPart = (hashIdx >= 0 ? dest.slice(0, hashIdx) : dest).replace(/[\\/]+$/, '')
-    const lastSlash = Math.max(pathPart.lastIndexOf('/'), pathPart.lastIndexOf('\\'))
-    const rawBase = lastSlash >= 0 ? pathPart.slice(lastSlash + 1) : pathPart
-    if (rawBase.length === 0) continue
-    let base = rawBase
-    if (RE_PCT_ENCODED.test(rawBase)) {
-      try { base = decodeURIComponent(rawBase) } catch {}
-    }
     const before = label.slice(0, idx)
     const after = label.slice(idx + INVALID_URL_TOKEN.length)
     const tailMatch = before.match(RE_NAME_PREFIX_TAIL)
     const namePrefix = tailMatch ? tailMatch[1] : ''
     const leadPrefix = tailMatch ? before.slice(0, before.length - namePrefix.length) : before
+    let base = ''
+    if (RE_URI_SCHEME.test(dest) && !RE_WIN_DRIVE.test(dest)) {
+      // Repair non-search http(s) links from dest; skip non-http schemes and search URLs.
+      if (!isHttpUrl(dest) || dest.includes('/search?')) continue
+      base = dest
+      if (namePrefix.length > 0) {
+        try {
+          const pathPart = new URL(dest).pathname.replace(/\/+$/, '')
+          const slash = pathPart.lastIndexOf('/')
+          const rawUrlBase = slash >= 0 ? pathPart.slice(slash + 1) : pathPart
+          let urlBase = rawUrlBase
+          if (RE_PCT_ENCODED.test(rawUrlBase)) {
+            try { urlBase = decodeURIComponent(rawUrlBase) } catch {}
+          }
+          if (urlBase.length > 0 && urlBase.toLowerCase().startsWith(namePrefix.toLowerCase())) base = urlBase
+        } catch {}
+      }
+    } else {
+      const hashIdx = dest.indexOf('#')
+      const pathPart = (hashIdx >= 0 ? dest.slice(0, hashIdx) : dest).replace(/[\\/]+$/, '')
+      const lastSlash = Math.max(pathPart.lastIndexOf('/'), pathPart.lastIndexOf('\\'))
+      const rawBase = lastSlash >= 0 ? pathPart.slice(lastSlash + 1) : pathPart
+      if (rawBase.length === 0) continue
+      base = rawBase
+      if (RE_PCT_ENCODED.test(rawBase)) {
+        try { base = decodeURIComponent(rawBase) } catch {}
+      }
+    }
     const restoredLabel = namePrefix.length > 0 && base.toLowerCase().startsWith(namePrefix.toLowerCase())
       ? `${leadPrefix}${base}${after}`
       : `${before}${base}${after}`
@@ -1050,27 +1070,38 @@ function extractSearchQuery(rawUrl, baseOrigin, baseParent) {
  * @returns {string} text with local file and rewritten http(s) links restored.
  */
 export function restoreLocalLinks(text, baseOrOpts) {
-  if (typeof text !== 'string' || !text.includes('](')) return text
+  if (typeof text !== 'string') return text
+  const hasLink = text.includes('](')
   const hasSearch = text.includes('/search?')
-  const hasInvalidLabel = text.includes(INVALID_URL_TOKEN)
+  const hasInvalidLabel = hasLink && text.includes(INVALID_URL_TOKEN)
   if (!hasSearch && !hasInvalidLabel) return text
   let out = text
   if (hasSearch) {
     const opts = typeof baseOrOpts === 'string' ? { base: baseOrOpts } : (baseOrOpts ?? {})
     const { baseOrigin, baseParent } = baseOriginParentOf(opts.base)
-    out = out.replace(RE_HTTP_LINK, (match, angleUrl, bareUrl, offset, full) => {
-      const q = extractSearchQuery(angleUrl ?? bareUrl, baseOrigin, baseParent)
-      if (q === undefined) return match
-      const getLabel = () => linkLabelBefore(full, offset, opts.prefix)
-      if (isHttpUrl(q)) {
-        const label = getLabel()
-        if (label.length > 0 && !RE_HTTP_URL.test(label) && RE_SEARCH_LABEL.test(label)) return match
-      } else if (!looksLikeLocalPath(q, { cwd: opts.cwd, existsCache: opts.existsCache, hasAngles: angleUrl !== undefined, getLabel })) {
-        return match
-      }
-      const needsAngles = angleUrl !== undefined || /[\s()]/.test(q)
-      return needsAngles ? `](<${q}>)` : `](${q})`
-    })
+    if (hasLink) {
+      out = out.replace(RE_HTTP_LINK, (match, angleUrl, bareUrl, offset, full) => {
+        const q = extractSearchQuery(angleUrl ?? bareUrl, baseOrigin, baseParent)
+        if (q === undefined) return match
+        const getLabel = () => linkLabelBefore(full, offset, opts.prefix)
+        if (isHttpUrl(q)) {
+          const label = getLabel()
+          if (label.length > 0 && !RE_HTTP_URL.test(label) && RE_SEARCH_LABEL.test(label)) return match
+        } else if (!looksLikeLocalPath(q, { cwd: opts.cwd, existsCache: opts.existsCache, hasAngles: angleUrl !== undefined, getLabel })) {
+          return match
+        }
+        const needsAngles = angleUrl !== undefined || /[\s()]/.test(q)
+        return needsAngles ? `](<${q}>)` : `](${q})`
+      })
+    }
+    if (out.includes('/search?')) {
+      out = out.replace(RE_BARE_HTTP_URL, (match, offset, full) => {
+        // Do not override Markdown links intentionally preserved by RE_SEARCH_LABEL above.
+        if (offset >= 2 && (full.startsWith('](', offset - 2) || (offset >= 3 && full.startsWith('](<', offset - 3)))) return match
+        const q = extractSearchQuery(match, baseOrigin, baseParent)
+        return q !== undefined && isHttpUrl(q) ? q : match
+      })
+    }
   }
   return hasInvalidLabel ? restoreInvalidUrlLabels(out) : out
 }
@@ -1110,42 +1141,108 @@ function matchingBracketStart(text, closeIdx, minStart = 0) {
   return -1
 }
 
-/** Hold back an unclosed Markdown link (or incomplete `[...]` label) at the end of a streamed chunk. */
+/** Hold back an unclosed Markdown link, `[...]` label, or bare `/search` URL at the end of a streamed chunk. */
 function trimIncompleteLink(text) {
-  if (!text.includes('[') && !text.includes(']')) return text
-  const open = text.lastIndexOf('](')
-  if (open !== -1) {
-    const tailStart = open + 2
-    if (text.length - tailStart < 512 && text.indexOf(')', tailStart) === -1 && text.indexOf('\n', tailStart) === -1) {
-      const labelStart = matchingBracketStart(text, open)
-      if (labelStart !== -1 && text.slice(labelStart, open).includes(INVALID_URL_TOKEN)) {
-        return text.slice(0, labelStart)
+  const hasBracket = text.includes('[') || text.includes(']')
+  if (hasBracket) {
+    const open = text.lastIndexOf('](')
+    if (open !== -1) {
+      const tailStart = open + 2
+      if (text.length - tailStart < 512 && text.indexOf(')', tailStart) === -1 && text.indexOf('\n', tailStart) === -1) {
+        const labelStart = matchingBracketStart(text, open)
+        if (labelStart !== -1 && text.slice(labelStart, open).includes(INVALID_URL_TOKEN)) {
+          return text.slice(0, labelStart)
+        }
+        return text.slice(0, open)
       }
-      return text.slice(0, open)
     }
-  }
-  const lineStart = text.lastIndexOf('\n') + 1
-  if (text.indexOf('[', lineStart) !== -1) {
-    const stack = []
-    let lastClosedStart = -1
-    for (let i = lineStart; i < text.length; i++) {
-      const ch = text.charCodeAt(i)
-      if (ch === 91) stack.push(i)
-      else if (ch === 93 && stack.length > 0) lastClosedStart = stack.pop()
-    }
-    const holdIdx = stack.find((idx) => text.length - idx < 160)
-    if (holdIdx !== undefined) {
-      return text.slice(0, holdIdx)
-    }
-    if (text.endsWith(']')) {
-      if (lastClosedStart !== -1 && text.length - lastClosedStart < 160 && text.slice(lastClosedStart).includes(INVALID_URL_TOKEN)) {
-        return text.slice(0, lastClosedStart)
+    const lineStart = text.lastIndexOf('\n') + 1
+    if (text.indexOf('[', lineStart) !== -1) {
+      const stack = []
+      let lastClosedStart = -1
+      for (let i = lineStart; i < text.length; i++) {
+        const ch = text.charCodeAt(i)
+        if (ch === 91) stack.push(i)
+        else if (ch === 93 && stack.length > 0) lastClosedStart = stack.pop()
       }
+      const holdIdx = stack.find((idx) => text.length - idx < 160)
+      if (holdIdx !== undefined) {
+        return text.slice(0, holdIdx)
+      }
+      if (text.endsWith(']')) {
+        if (lastClosedStart !== -1 && text.length - lastClosedStart < 160 && text.slice(lastClosedStart).includes(INVALID_URL_TOKEN)) {
+          return text.slice(0, lastClosedStart)
+        }
+        return text.slice(0, -1)
+      }
+    } else if (text.endsWith(']')) {
       return text.slice(0, -1)
     }
-    return text
   }
-  return text.endsWith(']') ? text.slice(0, -1) : text
+  // Hold back a trailing bare `http(s)://.../search...` URL until whitespace/delimiter arrives.
+  const searchPos = text.lastIndexOf('/search')
+  if (searchPos !== -1 && text.length - searchPos < 512) {
+    const httpPos = text.lastIndexOf('http', searchPos)
+    if (httpPos !== -1 && text.length - httpPos < 512) {
+      const tail = text.slice(httpPos)
+      if (/^https?:\/\/[^\s<>()"'\]`]+$/i.test(tail)) {
+        return text.slice(0, httpPos)
+      }
+    }
+  }
+  return text
+}
+
+/**
+ * Reconcile an upstream mid-stream rewrite against already-emitted text so
+ * streamed deltas and the final text block stay strictly monotonic.
+ * When upstream retroactively replaces an earlier URL/domain with `[invalid URL]`,
+ * preserve the clean emitted prefix and append only the genuinely new tail.
+ */
+function reconcileRewrittenTail(emitted, candidate) {
+  if (emitted.length === 0 || candidate.startsWith(emitted)) return candidate
+  let lcp = 0
+  const minLen = Math.min(emitted.length, candidate.length)
+  while (lcp < minLen && emitted.charCodeAt(lcp) === candidate.charCodeAt(lcp)) lcp++
+  const emittedAfterLen = emitted.length - lcp
+  const maxAnchor = Math.min(emittedAfterLen, 48)
+  for (let len = maxAnchor; len >= 6; len--) {
+    const anchor = emitted.slice(emitted.length - len)
+    const pos = candidate.indexOf(anchor, lcp)
+    if (pos !== -1) {
+      return emitted + candidate.slice(pos + len)
+    }
+  }
+  const lastToken = candidate.lastIndexOf(INVALID_URL_TOKEN)
+  if (lastToken >= lcp) {
+    const rest = candidate.slice(lastToken + INVALID_URL_TOKEN.length)
+    for (let len = Math.min(emittedAfterLen, 5); len >= 3; len--) {
+      const anchor = emitted.slice(emitted.length - len)
+      if (rest.startsWith(anchor)) {
+        return emitted + rest.slice(len)
+      }
+    }
+  }
+  return emitted
+}
+
+/** Whether any parsed tool call carries `[invalid URL]` in its serialized arguments. */
+function hasInvalidUrlInCalls(calls) {
+  return Array.isArray(calls) && calls.some((call) => typeof call?.arguments === 'string' && call.arguments.includes(INVALID_URL_TOKEN))
+}
+
+/** Whether the incoming request context already mentions literal `[invalid URL]` (avoids false retries). */
+function contextMentionsInvalidUrl(options) {
+  if (typeof options?.system === 'string' && options.system.includes(INVALID_URL_TOKEN)) return true
+  for (const message of options?.messages ?? []) {
+    if (textOf(message).includes(INVALID_URL_TOKEN)) return true
+    if (Array.isArray(message?.content)) {
+      for (const block of message.content) {
+        if (block?.type === 'tool-call' && typeof block.arguments === 'string' && block.arguments.includes(INVALID_URL_TOKEN)) return true
+      }
+    }
+  }
+  return false
 }
 
 /** Recursively sanitize auto-linkified URLs and rewritten search/local links inside tool call arguments. */
@@ -1713,7 +1810,7 @@ export class GeminiWebAdapter {
         return
       }
       // Fallback when upstream rewrote an earlier prefix mid-stream.
-      const safeText = trimIncompleteLink(restoreLocalLinks(update.text, linkOptsFor()))
+      const safeText = reconcileRewrittenTail(roundStreamedText, trimIncompleteLink(restoreLocalLinks(update.text, linkOptsFor())))
       if (safeText.length > roundStreamedText.length && safeText.startsWith(roundStreamedText)) {
         if (!textStarted) {
           textStarted = true
@@ -1821,6 +1918,7 @@ export class GeminiWebAdapter {
       let internalCarSwitches = 0
       let internalLimitWarned = false
       let malformedRetried = false
+      let invalidUrlRetried = false
       for (;;) {
         let turn
         try {
@@ -1949,7 +2047,31 @@ export class GeminiWebAdapter {
           this.options.log?.(`retrying malformed tool_calls envelope once (${raw.length} chars): ${preview.replace(/\s+/g, ' ')}`)
           thread = { conv: turn.conv, resp: turn.resp }
           threaded = true
-          pendingThreadedPrompt = MALFORMED_ENVELOPE_RETRY_PROMPT
+          pendingThreadedPrompt = turn.text.includes(INVALID_URL_TOKEN) ? INVALID_URL_RETRY_PROMPT : MALFORMED_ENVELOPE_RETRY_PROMPT
+          images = []
+          uploadedFor = undefined
+          emittedRawLen = 0
+          emittedRawPrefix = ''
+          holding = true
+          continue
+        }
+        if (
+          roundStreamedText.length === 0
+          && !hasMedia
+          && hasTools
+          && turnCalls !== undefined
+          && !invalidUrlRetried
+          && turn.conv
+          && turn.resp
+          && hasInvalidUrlInCalls(turnCalls)
+          && !contextMentionsInvalidUrl(options)
+        ) {
+          invalidUrlRetried = true
+          const names = [...new Set(turnCalls.filter((call) => call.arguments.includes(INVALID_URL_TOKEN)).map((call) => call.name))].join(', ')
+          this.options.log?.(`retrying tool_calls corrupted by upstream ${INVALID_URL_TOKEN} once (${names})`)
+          thread = { conv: turn.conv, resp: turn.resp }
+          threaded = true
+          pendingThreadedPrompt = INVALID_URL_RETRY_PROMPT
           images = []
           uploadedFor = undefined
           emittedRawLen = 0
@@ -2188,7 +2310,7 @@ export class GeminiWebAdapter {
     }
     const roundRestoredText = result.text.startsWith(emittedRawPrefix)
       ? roundStreamedText + restoreLocalLinks(result.text.slice(emittedRawLen), linkOptsFor(emittedRawPrefix.slice(-160)))
-      : restoreLocalLinks(result.text, finalLinkOpts)
+      : reconcileRewrittenTail(roundStreamedText, restoreLocalLinks(result.text, finalLinkOpts))
     const restoredText = committedText + roundRestoredText
     let answer = calls === undefined ? restoredText : ''
     let presentCall

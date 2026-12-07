@@ -3195,6 +3195,8 @@ await check('restoreLocalLinks handles dotfiles and repairs [invalid URL] local 
     link('scripts/[invalid URL]:12–20', '<skills/research-search/scripts/paginate.py#L12-L20>'),
     link('[invalid URL]', `<${proxySearch}scripts/install.py>`),
     link('[invalid URL]', 'https://' + 'example.' + 'com/page.md'),
+    link('check_[invalid URL]', 'https://' + 'example.' + 'com/scripts/check_prose.py'),
+    link('[invalid URL]', 'mailto:user@example.com'),
   ].join(' | ')
   assert.equal(restoreLocalLinks(input), [
     link('.gitignore', '<.gitignore>'),
@@ -3202,7 +3204,9 @@ await check('restoreLocalLinks handles dotfiles and repairs [invalid URL] local 
     link('check_prose' + '.py', '<skills/research-writing/scripts/check_prose.py>'),
     link('scripts/paginate' + '.py:12–20', '<skills/research-search/scripts/paginate.py#L12-L20>'),
     link('install' + '.py', '<scripts/install.py>'),
-    link('[invalid URL]', 'https://' + 'example.' + 'com/page.md'),
+    link('https://' + 'example.' + 'com/page.md', 'https://' + 'example.' + 'com/page.md'),
+    link('check_prose' + '.py', 'https://' + 'example.' + 'com/scripts/check_prose.py'),
+    link('[invalid URL]', 'mailto:user@example.com'),
   ].join(' | '))
 
   const lead = 'Here is a long enough opening sentence before the links: '
@@ -3380,6 +3384,172 @@ await check('restoreLocalLinks and tool argument sanitization unwrap search-rewr
     { url: `${googleSearch}${apiUrl}&tbm=isch` },
     { url: `${githubSearch}${apiUrl}` },
   ])
+})
+
+await check('restoreLocalLinks unwraps bare prose search URLs (including backticks) and streams without leaking', async () => {
+  const proxySearch = 'https://' + 'gs.' + 'proxy.example/gemini/official/search?q='
+  const googleSearch = 'https://' + 'www.' + 'google.com/search?q='
+  const targetUrl = 'https://' + 'api.' + 'github.' + 'com/repos/dawn2766/dsh-gemini-web'
+  const localProxy = 'http://' + '127.0.0.1:7897'
+  const link = (label, dest) => `[${label}](${dest})`
+
+  const prose = `Visit ${proxySearch}${targetUrl} or \`${googleSearch}${targetUrl}\` or ${googleSearch}deepseek+harness and ${link('Search Google', `${googleSearch}${targetUrl}`)}`
+  assert.equal(
+    restoreLocalLinks(prose, 'https://' + 'chat.proxy.example'),
+    `Visit ${targetUrl} or \`${targetUrl}\` or ${googleSearch}deepseek+harness and ${link('Search Google', `${googleSearch}${targetUrl}`)}`,
+  )
+
+  // Streaming holdback across bare /search?q= chunk boundary.
+  const lead = 'Opening sentence long enough to flush holdback: '
+  const c1 = `${lead}${proxySearch}htt`
+  const c2 = `${c1}ps://api.github.com/repos `
+  const c3 = `${c2}done.`
+  const site = {
+    streamTurn: async (_session, _payload, onGrow) => {
+      for (const text of [c1, c2, c3]) onGrow?.({ steps: [], text, media: [] })
+      return { text: c3, steps: [], conv: 'c-bare', resp: 'r-bare', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://' + 'chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {}, invalidate() {},
+      rebuild: async () => ({ base: 'https://' + 'chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.generate({
+    model: 'gemini-neon',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'check bare search streaming' }] }],
+  })) chunks.push(chunk)
+  const deltas = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text)
+  assert.ok(deltas.every((d) => !d.includes('/search?q=')), 'no bare /search?q= leaked mid-stream')
+  assert.equal(deltas.join(''), `${lead}https://api.github.com/repos done.`)
+
+  // Auto-linked [invalid URL] in tool arguments unwraps back to the bare URL.
+  const env = JSON.stringify({
+    tool_calls: [
+      { name: 'web_fetch', arguments: { url: link('[invalid URL]', localProxy) } },
+      { name: 'web_fetch', arguments: { url: link('[invalid URL]', `${proxySearch}${localProxy}`) } },
+    ],
+  })
+  const toolChunks = await framesOf([[frameWith(env)]], { tools: [{ name: 'web_fetch' }] })
+  const toolArgs = toolChunks.filter((c) => c.type === 'block-end' && c.block?.type === 'tool-call').map((c) => JSON.parse(c.block.arguments))
+  assert.deepEqual(toolArgs, [{ url: localProxy }, { url: localProxy }])
+})
+
+await check('adapter reconciles retroactive mid-stream [invalid URL] rewrites without losing streamed text', async () => {
+  const lead = 'Check proxy endpoint http://127.0.0.1:7897 and then inspect the tunnel '
+  const rewritten = 'Check proxy endpoint [invalid URL] and then inspect the tunnel logs for details.'
+  const site = {
+    streamTurn: async (_session, _payload, onGrow) => {
+      onGrow?.({ steps: [], text: lead, media: [] })
+      onGrow?.({ steps: [], text: rewritten, media: [] })
+      return { text: rewritten, steps: [], conv: 'c-rew', resp: 'r-rew', media: [] }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://' + 'chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {}, invalidate() {},
+      rebuild: async () => ({ base: 'https://' + 'chat.proxy.example', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.generate({
+    model: 'gemini-neon',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'check proxy' }] }],
+  })) chunks.push(chunk)
+  const deltas = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  const endBlock = chunks.find((c) => c.type === 'block-end' && c.block.type === 'text')
+  const expected = `${lead}logs for details.`
+  assert.equal(deltas, expected)
+  assert.equal(endBlock?.block?.text, expected)
+})
+
+await check('adapter retries tool_calls corrupted by upstream [invalid URL] once using \\u002e escaping without false-retrying intentional mentions', async () => {
+  const prompts = []
+  const logs = []
+  let turnCount = 0
+  const site = {
+    streamTurn: async (_session, payload) => {
+      prompts.push(payload.inner[0][0])
+      turnCount++
+      if (turnCount === 1) {
+        return {
+          text: JSON.stringify({ tool_calls: [{ name: 'pwsh', arguments: { command: 'node -e "console.log([invalid URL]())"' } }] }),
+          steps: [], conv: 'c-inv', resp: 'r-inv-1', media: [],
+        }
+      }
+      return {
+        text: '{"tool_calls":[{"name":"pwsh","arguments":{"command":"node -e \\"console\\u002elog(Date\\u002enow())\\""}}]}',
+        steps: [], conv: 'c-inv', resp: 'r-inv-2', media: [],
+      }
+    },
+  }
+  const adapter = new GeminiWebAdapter({
+    site,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {}, invalidate() {},
+      rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+    log: (msg) => logs.push(msg),
+  })
+  const chunks = []
+  for await (const c of adapter.generate({
+    model: 'gemini-neon',
+    tools: [{ name: 'pwsh' }],
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'print current timestamp' }] }],
+  })) chunks.push(c)
+  const call = chunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.equal(prompts.length, 2)
+  assert.ok(prompts[1].includes('\\u002e'), 'retry prompt instructs \\u002e escaping')
+  assert.deepEqual(JSON.parse(call.block.arguments), { command: 'node -e "console.log(Date.now())"' })
+  assert.ok(logs.some((l) => l.includes('retrying tool_calls corrupted by upstream [invalid URL] once (pwsh)')))
+
+  // When the user prompt legitimately mentions [invalid URL], do not trigger a spurious retry.
+  let intentionalCalls = 0
+  const site2 = {
+    streamTurn: async () => {
+      intentionalCalls++
+      return {
+        text: JSON.stringify({ tool_calls: [{ name: 'grep', arguments: { pattern: '[invalid URL]' } }] }),
+        steps: [], conv: 'c-ok', resp: 'r-ok', media: [],
+      }
+    },
+  }
+  const adapter2 = new GeminiWebAdapter({
+    site: site2,
+    sessions: {
+      ensure: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      warm() {}, invalidate() {},
+      rebuild: async () => ({ base: 'https://x', cookies: [], tokens: { at: 'a', fsid: 'f', bl: 'b' }, carId: 'car-1' }),
+      discardCar() {},
+    },
+    readAccount: async () => ({}),
+    readImage: async () => undefined,
+  })
+  const chunks2 = []
+  for await (const c of adapter2.generate({
+    model: 'gemini-neon',
+    tools: [{ name: 'grep' }],
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'grep for [invalid URL] in code' }] }],
+  })) chunks2.push(c)
+  assert.equal(intentionalCalls, 1, 'no spurious retry when context mentions [invalid URL]')
+  const call2 = chunks2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.deepEqual(JSON.parse(call2.block.arguments), { pattern: '[invalid URL]' })
 })
 
 console.log('gemini-web private virtual tools (attach_media & switch_car)')
