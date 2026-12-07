@@ -3938,6 +3938,7 @@ await check('tool preamble instructs forward slashes in Markdown file links whil
   for await (const _ of adapter.generate({ model: 'gemini-neon', messages: m2, tools })) {}
   assert.equal(prompts.length, 2)
   assert.ok(prompts[0].includes('forward slashes (/) even for Windows paths'), 'turn 1 preamble includes forward-slash link rule')
+  assert.ok(prompts[0].includes('executed locally on the user\'s host'), 'turn 1 preamble clarifies local host tool execution')
   assert.ok(prompts[1].startsWith('To call a tool, reply with ONLY'), 'turn 2 keeps compact protocol reminder')
   assert.ok(!prompts[1].includes('forward slashes'), 'turn 2 omits forward-slash link rule')
 })

@@ -275,6 +275,7 @@ function toolsPreamble(tools) {
     '{"tool_calls":[{"name":"<tool name>","arguments":{...}}]}',
     'You may batch multiple independent calls in one tool_calls array. Escape backslashes as \\\\, double quotes as \\", and newlines as \\n inside JSON string values.',
     'If no tool is needed, answer normally in prose. Never mix prose with the JSON envelope.',
+    'These tools are executed locally on the user\'s host under the session\'s permissions (separate from any cloud sandbox), so call them directly for local file and shell operations.',
     'In Markdown file links, always use forward slashes (/) even for Windows paths (e.g., C:/Users/name/.dir/file) so backslashes before punctuation like \\. are not stripped.',
   ].join('\n')
 }
