@@ -3302,6 +3302,19 @@ await check('restoreLocalLinks handles edge cases: long dotfiles, unencoded #L, 
   }
 })
 
+await check('restoreLocalLinks stays linear on dense [invalid URL] lines and preserves malformed destinations', () => {
+  const link = (label, dest) => `[${label}](${dest})`
+  const proxySearch = 'https://' + 'gs.' + 'proxy.example/gemini/official/search?q='
+  const webLink = link('GitHub', 'https://' + 'github.' + 'com/dawn2766/dsh-gemini-web')
+  const denseNoise = ('`[invalid URL]` ' + webLink + ' ').repeat(400)
+  const tail = `${link('[invalid URL]', '<docs/guide' + '.md>')} | ${link('[invalid URL]', '<docs/broken' + '.md')} | ${link('file', `<${proxySearch}src/adapter.mjs>`)}`
+  const started = performance.now()
+  const out = restoreLocalLinks(denseNoise + tail, 'https://' + 'chat.proxy.example')
+  const elapsedMs = performance.now() - started
+  assert.equal(out, `${denseNoise}${link('guide' + '.md', '<docs/guide' + '.md>')} | ${link('[invalid URL]', '<docs/broken' + '.md')} | ${link('file', '<src/adapter.mjs>')}`)
+  assert.ok(elapsedMs < 200, `expected linear-time scan (<200ms), got ${elapsedMs.toFixed(1)}ms`)
+})
+
 console.log('gemini-web private virtual tools (attach_media & switch_car)')
 
 await check('attach_media attaches local video/audio/pdf internally on the same thread without leaking to DSH', async () => {

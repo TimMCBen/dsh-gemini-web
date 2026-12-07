@@ -787,14 +787,22 @@ function unwrapAutoLinks(text) {
     const label = text.slice(open + 1, mid)
     if (/^https?:\/\/\S+$/.test(label)) {
       const hrefStart = mid + 2
-      const bareExact = `${label})`
-      const bareAlt = label.endsWith('/') ? `${label.slice(0, -1)})` : `${label}/)`
-      const angleExact = `<${label}>)`
-      const angleAlt = label.endsWith('/') ? `<${label.slice(0, -1)}>)` : `<${label}/>)`
-      const matched = [bareExact, bareAlt, angleExact, angleAlt].find((cand) => text.startsWith(cand, hrefStart))
-      if (matched !== undefined) {
+      const altLabel = label.endsWith('/') ? label.slice(0, -1) : `${label}/`
+      let matchLen = 0
+      if (text.startsWith(label, hrefStart) && text[hrefStart + label.length] === ')') {
+        matchLen = label.length + 1
+      } else if (text.startsWith(altLabel, hrefStart) && text[hrefStart + altLabel.length] === ')') {
+        matchLen = altLabel.length + 1
+      } else if (text[hrefStart] === '<') {
+        if (text.startsWith(label, hrefStart + 1) && text.startsWith('>)', hrefStart + 1 + label.length)) {
+          matchLen = label.length + 3
+        } else if (text.startsWith(altLabel, hrefStart + 1) && text.startsWith('>)', hrefStart + 1 + altLabel.length)) {
+          matchLen = altLabel.length + 3
+        }
+      }
+      if (matchLen > 0) {
         out += text.slice(cursor, open) + label
-        cursor = hrefStart + matched.length
+        cursor = hrefStart + matchLen
         continue
       }
     }
@@ -838,13 +846,48 @@ function pathExistsInCwd(cwd, pathPart, existsCache) {
 const EXTENSIONLESS_FILENAMES = new Set(['Makefile', 'Dockerfile', 'LICENSE', 'README', 'CHANGELOG', 'Gemfile', 'Procfile', 'Justfile', 'Rakefile'])
 
 const DOTFILE_RE = /^\.[a-z][a-z0-9._-]*$/i
+const RE_URI_SCHEME = /^[a-z][a-z0-9+.-]*:/i
+const RE_WIN_DRIVE = /^[a-z]:[\\/]/i
+const RE_SEARCH_OPERATOR = /(?:^|\s)(?:site|filetype|inurl|intitle|ext):/i
+const RE_WEB_HOST_SEG = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|gov|edu|cn|co|uk|de|jp|fr|ru|info|biz|me|tv|cc|xyz)$/i
+const RE_LINE_ANCHOR = /^#L\d+(?:-L?\d+)?$/i
+const RE_REL_OR_ROOT = /^(?:\.\.?[\\/]|\/|~\/)/
+const RE_FILE_EXT = /\.([a-z0-9]{1,10})$/i
+const RE_SINGLE_FILE = /^[a-z0-9._-]+\.[a-z][a-z0-9]{0,9}$/i
+const RE_SEARCH_LABEL = /\b(?:google|search)\b|搜索|检索/i
+const RE_HTTP_LINK = /\]\((?:<(https?:\/\/[^<>\s]+)>|(https?:\/\/[^\s<>()]+))\)/g
+const RE_GOOGLE_HOST = /^(?:www\.)?google\.com$/
+const RE_GEMINI_SEARCH_PATH = /^\/gemini\/.+\/search$/i
+const RE_NAME_PREFIX_TAIL = /([a-z0-9._-]+)$/i
+const RE_PCT_ENCODED = /%[0-9a-f]{2}/i
+
+let cachedBaseUrl = ''
+let cachedBaseOrigin = ''
+let cachedBaseParent = ''
+
+/** Resolve and cache origin + registrable parent domain for `opts.base`. */
+function baseOriginParentOf(base) {
+  if (typeof base !== 'string' || base.length === 0) return { baseOrigin: '', baseParent: '' }
+  if (base === cachedBaseUrl) return { baseOrigin: cachedBaseOrigin, baseParent: cachedBaseParent }
+  let baseOrigin = ''
+  let baseParent = ''
+  try {
+    const parsed = new URL(base)
+    baseOrigin = parsed.origin
+    baseParent = parentDomainOf(parsed.hostname)
+  } catch {}
+  cachedBaseUrl = base
+  cachedBaseOrigin = baseOrigin
+  cachedBaseParent = baseParent
+  return { baseOrigin, baseParent }
+}
 
 /** Whether a decoded `search?q=` value is a local file reference rather than a web query. */
-function looksLikeLocalPath(raw, { cwd, existsCache, hasAngles = false, label = '' } = {}) {
+function looksLikeLocalPath(raw, { cwd, existsCache, hasAngles = false, getLabel } = {}) {
   const value = raw.trim()
   if (value.length === 0 || /[\r\n]/.test(value)) return false
-  if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) return false
-  if (/(?:^|\s)(?:site|filetype|inurl|intitle|ext):/i.test(value) || /["']/.test(value)) return false
+  if (RE_URI_SCHEME.test(value) && !RE_WIN_DRIVE.test(value)) return false
+  if (RE_SEARCH_OPERATOR.test(value) || value.includes('"') || value.includes("'")) return false
   const hashIdx = value.indexOf('#')
   const pathPart = hashIdx >= 0 ? value.slice(0, hashIdx) : value
   const hashPart = hashIdx >= 0 ? value.slice(hashIdx) : ''
@@ -852,20 +895,19 @@ function looksLikeLocalPath(raw, { cwd, existsCache, hasAngles = false, label = 
   const segments = pathPart.split(/[\\/]/)
   const firstSeg = segments[0]
   const lastSeg = segments[segments.length - 1]
-  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|gov|edu|cn|co|uk|de|jp|fr|ru|info|biz|me|tv|cc|xyz)$/i.test(firstSeg)) {
-    return false
-  }
+  if (RE_WEB_HOST_SEG.test(firstSeg)) return false
   // Tier 1: unambiguous file-reference syntax (line anchors, drive/relative/root prefixes, multi-segment file/dotfile/known filename).
-  if (/^#L\d+(?:-L?\d+)?$/i.test(hashPart)) return true
-  if (/^[a-z]:[\\/]/i.test(pathPart)) return true
-  if (/^(?:\.\.?[\\/]|\/|~\/)/.test(pathPart)) return true
+  if (RE_LINE_ANCHOR.test(hashPart)) return true
+  if (RE_WIN_DRIVE.test(pathPart)) return true
+  if (RE_REL_OR_ROOT.test(pathPart)) return true
   if (segments.length > 1 && lastSeg.length > 0) {
-    const extMatch = lastSeg.match(/\.([a-z0-9]{1,10})$/i)
+    const extMatch = lastSeg.match(RE_FILE_EXT)
     if (extMatch && !/^\d+$/.test(extMatch[1])) return true
     if (DOTFILE_RE.test(lastSeg) || EXTENSIONLESS_FILENAMES.has(lastSeg)) return true
   }
-  // Reject explicit web-search labels before looser workspace/angle-bracket tiers.
-  if (/\b(?:google|search)\b|搜索|检索/i.test(label)) return false
+  // Reject explicit web-search labels before looser workspace/angle-bracket tiers (computed lazily).
+  const label = typeof getLabel === 'function' ? getLabel() : ''
+  if (label.length > 0 && RE_SEARCH_LABEL.test(label)) return false
   // Tier 2: verified against the actual workspace directory (cached per turn).
   if (cwd) {
     const hasSep = segments.length > 1
@@ -879,7 +921,7 @@ function looksLikeLocalPath(raw, { cwd, existsCache, hasAngles = false, label = 
   }
   // Tier 3: without a workspace cwd, restore single filenames (including dotfiles) only when explicitly angle-bracketed.
   if (hasAngles) {
-    if (/^[a-z0-9._-]+\.[a-z][a-z0-9]{0,9}$/i.test(pathPart) || DOTFILE_RE.test(pathPart) || EXTENSIONLESS_FILENAMES.has(pathPart)) {
+    if (RE_SINGLE_FILE.test(pathPart) || DOTFILE_RE.test(pathPart) || EXTENSIONLESS_FILENAMES.has(pathPart)) {
       return true
     }
   }
@@ -889,9 +931,6 @@ function looksLikeLocalPath(raw, { cwd, existsCache, hasAngles = false, label = 
 /** Literal placeholder Gemini-Web's server-side URL filter substitutes for ccTLD-like filenames (`.md`, `.py`, etc.). */
 const INVALID_URL_TOKEN = '[invalid URL]'
 
-/** Matches a single-line Markdown link whose label contains `[invalid URL]`. */
-const RE_INVALID_URL_LINK = /\[((?:[^\[\]\r\n]|\[invalid URL\])*\[invalid URL\](?:[^\[\]\r\n]|\[invalid URL\])*)\]\((?:<([^<>\r\n]+)>|([^\s<>()\r\n]+))\)/g
-
 /**
  * Repair Markdown link labels corrupted by Gemini-Web's `[invalid URL]` filter
  * using the link's own local file target (e.g. `[[invalid URL]](<a/state.md>)` -> `[state.md](<a/state.md>)`,
@@ -899,30 +938,59 @@ const RE_INVALID_URL_LINK = /\[((?:[^\[\]\r\n]|\[invalid URL\])*\[invalid URL\](
  */
 function restoreInvalidUrlLabels(text) {
   if (!text.includes(INVALID_URL_TOKEN) || !text.includes('](')) return text
-  return text.replace(RE_INVALID_URL_LINK, (match, label, angleDest, bareDest) => {
-    const dest = angleDest ?? bareDest
+  let out = ''
+  let lastCopy = 0
+  let pos = 0
+  while (pos < text.length) {
+    const mid = text.indexOf('](', pos)
+    if (mid === -1) break
+    pos = mid + 2
+    const open = matchingBracketStart(text, mid, lastCopy)
+    if (open === -1) continue
+    const label = text.slice(open + 1, mid)
+    const idx = label.indexOf(INVALID_URL_TOKEN)
+    if (idx === -1 || label.lastIndexOf(INVALID_URL_TOKEN) !== idx) continue
+    const destStart = mid + 2
+    let dest = ''
+    let isAngle = false
+    let closeParen = -1
+    if (text[destStart] === '<') {
+      const closeAngle = text.indexOf('>', destStart + 1)
+      if (closeAngle === -1 || text[closeAngle + 1] !== ')') continue
+      dest = text.slice(destStart + 1, closeAngle)
+      if (dest.length === 0 || /[<>\r\n]/.test(dest)) continue
+      isAngle = true
+      closeParen = closeAngle + 1
+    } else {
+      closeParen = text.indexOf(')', destStart)
+      if (closeParen === -1) continue
+      dest = text.slice(destStart, closeParen)
+      if (dest.length === 0 || /[\s<>()\r\n]/.test(dest)) continue
+    }
     // Skip external web URLs; allow local relative/absolute/Windows drive paths.
-    if (/^[a-z][a-z0-9+.-]*:/i.test(dest) && !/^[a-z]:[\\/]/i.test(dest)) return match
-    const pathPart = dest.split('#')[0].replace(/[\\/]+$/, '')
-    const rawBase = pathPart.split(/[\\/]/).pop() ?? ''
-    if (rawBase.length === 0) return match
+    if (RE_URI_SCHEME.test(dest) && !RE_WIN_DRIVE.test(dest)) continue
+    const hashIdx = dest.indexOf('#')
+    const pathPart = (hashIdx >= 0 ? dest.slice(0, hashIdx) : dest).replace(/[\\/]+$/, '')
+    const lastSlash = Math.max(pathPart.lastIndexOf('/'), pathPart.lastIndexOf('\\'))
+    const rawBase = lastSlash >= 0 ? pathPart.slice(lastSlash + 1) : pathPart
+    if (rawBase.length === 0) continue
     let base = rawBase
-    if (/%[0-9a-f]{2}/i.test(rawBase)) {
+    if (RE_PCT_ENCODED.test(rawBase)) {
       try { base = decodeURIComponent(rawBase) } catch {}
     }
-    const idx = label.indexOf(INVALID_URL_TOKEN)
-    if (idx === -1 || label.lastIndexOf(INVALID_URL_TOKEN) !== idx) return match
     const before = label.slice(0, idx)
     const after = label.slice(idx + INVALID_URL_TOKEN.length)
-    const tailMatch = before.match(/([a-z0-9._-]+)$/i)
+    const tailMatch = before.match(RE_NAME_PREFIX_TAIL)
     const namePrefix = tailMatch ? tailMatch[1] : ''
     const leadPrefix = tailMatch ? before.slice(0, before.length - namePrefix.length) : before
     const restoredLabel = namePrefix.length > 0 && base.toLowerCase().startsWith(namePrefix.toLowerCase())
       ? `${leadPrefix}${base}${after}`
       : `${before}${base}${after}`
-    const formattedDest = angleDest !== undefined ? `<${angleDest}>` : bareDest
-    return `[${restoredLabel}](${formattedDest})`
-  })
+    out += text.slice(lastCopy, open) + `[${restoredLabel}](${isAngle ? `<${dest}>` : dest})`
+    lastCopy = closeParen + 1
+    pos = lastCopy
+  }
+  return lastCopy === 0 ? text : out + text.slice(lastCopy)
 }
 
 /**
@@ -941,25 +1009,18 @@ export function restoreLocalLinks(text, baseOrOpts) {
   let out = text
   if (hasSearch) {
     const opts = typeof baseOrOpts === 'string' ? { base: baseOrOpts } : (baseOrOpts ?? {})
-    let baseOrigin = ''
-    let baseParent = ''
-    if (typeof opts.base === 'string' && opts.base.length > 0) {
-      try {
-        const parsedBase = new URL(opts.base)
-        baseOrigin = parsedBase.origin
-        baseParent = parentDomainOf(parsedBase.hostname)
-      } catch {}
-    }
-    out = out.replace(/\]\((?:<(https?:\/\/[^<>\s]+)>|(https?:\/\/[^\s<>()]+))\)/g, (match, angleUrl, bareUrl, offset, full) => {
+    const { baseOrigin, baseParent } = baseOriginParentOf(opts.base)
+    out = out.replace(RE_HTTP_LINK, (match, angleUrl, bareUrl, offset, full) => {
       const rawUrl = angleUrl ?? bareUrl
+      if (!rawUrl.includes('/search?')) return match
       let parsed
       try { parsed = new URL(rawUrl) } catch { return match }
       const host = parsed.hostname.toLowerCase()
-      const isGoogleSearch = /^(?:www\.)?google\.com$/.test(host) && parsed.pathname === '/search'
+      const isGoogleSearch = RE_GOOGLE_HOST.test(host) && parsed.pathname === '/search'
       const isProxySearch = parsed.pathname.endsWith('/search') && (
         (baseOrigin.length > 0 && parsed.origin === baseOrigin)
         || (baseParent.length > 0 && parentDomainOf(host) === baseParent)
-        || /^\/gemini\/.+\/search$/i.test(parsed.pathname)
+        || RE_GEMINI_SEARCH_PATH.test(parsed.pathname)
       )
       if (!isGoogleSearch && !isProxySearch) return match
       const { searchParams } = parsed
@@ -971,8 +1032,8 @@ export function restoreLocalLinks(text, baseOrOpts) {
       }
       if (!q) return match
       if (parsed.hash && !q.includes('#')) q += parsed.hash
-      const label = linkLabelBefore(full, offset, opts.prefix)
-      if (!looksLikeLocalPath(q, { cwd: opts.cwd, existsCache: opts.existsCache, hasAngles: angleUrl !== undefined, label })) return match
+      const getLabel = () => linkLabelBefore(full, offset, opts.prefix)
+      if (!looksLikeLocalPath(q, { cwd: opts.cwd, existsCache: opts.existsCache, hasAngles: angleUrl !== undefined, getLabel })) return match
       const needsAngles = angleUrl !== undefined || /[\s()]/.test(q)
       return needsAngles ? `](<${q}>)` : `](${q})`
     })
@@ -981,25 +1042,24 @@ export function restoreLocalLinks(text, baseOrOpts) {
 }
 
 /** Find the opening `[` index on the current line that matches the `]` at `closeIdx`, or -1. */
-function matchingBracketStart(text, closeIdx) {
-  const lineStart = text.lastIndexOf('\n', closeIdx) + 1
-  const stack = []
-  for (let i = lineStart; i <= closeIdx; i++) {
-    if (text[i] === '[') stack.push(i)
-    else if (text[i] === ']') {
-      const start = stack.pop()
-      if (i === closeIdx) return start ?? -1
-    }
+function matchingBracketStart(text, closeIdx, minStart = 0) {
+  let depth = 0
+  for (let i = closeIdx; i >= minStart; i--) {
+    const ch = text.charCodeAt(i)
+    if (ch === 10 || ch === 13) return -1
+    if (ch === 93) depth++
+    else if (ch === 91 && --depth === 0) return i
   }
   return -1
 }
 
 /** Hold back an unclosed Markdown link (or incomplete `[...]` label) at the end of a streamed chunk. */
 function trimIncompleteLink(text) {
+  if (!text.includes('[') && !text.includes(']')) return text
   const open = text.lastIndexOf('](')
   if (open !== -1) {
-    const tail = text.slice(open + 2)
-    if (!tail.includes(')') && !tail.includes('\n') && tail.length < 512) {
+    const tailStart = open + 2
+    if (text.length - tailStart < 512 && text.indexOf(')', tailStart) === -1 && text.indexOf('\n', tailStart) === -1) {
       const labelStart = matchingBracketStart(text, open)
       if (labelStart !== -1 && text.slice(labelStart, open).includes(INVALID_URL_TOKEN)) {
         return text.slice(0, labelStart)
@@ -1008,23 +1068,27 @@ function trimIncompleteLink(text) {
     }
   }
   const lineStart = text.lastIndexOf('\n') + 1
-  const stack = []
-  let lastClosedStart = -1
-  for (let i = lineStart; i < text.length; i++) {
-    if (text[i] === '[') stack.push(i)
-    else if (text[i] === ']' && stack.length > 0) lastClosedStart = stack.pop()
-  }
-  const holdIdx = stack.find((idx) => text.length - idx < 160)
-  if (holdIdx !== undefined) {
-    return text.slice(0, holdIdx)
-  }
-  if (text.endsWith(']')) {
-    if (lastClosedStart !== -1 && text.length - lastClosedStart < 160 && text.slice(lastClosedStart).includes(INVALID_URL_TOKEN)) {
-      return text.slice(0, lastClosedStart)
+  if (text.indexOf('[', lineStart) !== -1) {
+    const stack = []
+    let lastClosedStart = -1
+    for (let i = lineStart; i < text.length; i++) {
+      const ch = text.charCodeAt(i)
+      if (ch === 91) stack.push(i)
+      else if (ch === 93 && stack.length > 0) lastClosedStart = stack.pop()
     }
-    return text.slice(0, -1)
+    const holdIdx = stack.find((idx) => text.length - idx < 160)
+    if (holdIdx !== undefined) {
+      return text.slice(0, holdIdx)
+    }
+    if (text.endsWith(']')) {
+      if (lastClosedStart !== -1 && text.length - lastClosedStart < 160 && text.slice(lastClosedStart).includes(INVALID_URL_TOKEN)) {
+        return text.slice(0, lastClosedStart)
+      }
+      return text.slice(0, -1)
+    }
+    return text
   }
-  return text
+  return text.endsWith(']') ? text.slice(0, -1) : text
 }
 
 /** Recursively sanitize auto-linkified URLs and rewritten local links inside tool call arguments. */
