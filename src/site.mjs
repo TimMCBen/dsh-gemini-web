@@ -710,13 +710,15 @@ function createFrameScanner(onFrame) {
 
 /**
  * Step titles from the response's collapsible thinking panel.
+ * Deduplicated in first-seen order so upstream adjacent or cyclic repeats
+ * do not replay earlier titles while preserving monotonic prefix growth.
  * @param {unknown} candidate - the turn candidate.
- * @returns {string[]} the step titles, in order.
+ * @returns {string[]} the unique step titles, in order.
  */
 function stepsOf(candidate) {
   const list = candidate?.[37]?.[1]
   if (!Array.isArray(list)) return []
-  return list.map((step) => String(step?.[0] ?? '').trim()).filter(Boolean)
+  return [...new Set(list.map((step) => String(step?.[0] ?? '').trim()).filter(Boolean))]
 }
 
 /**
