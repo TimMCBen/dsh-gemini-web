@@ -140,11 +140,12 @@ await check('thinking steps stream as reasoning before the answer', async () => 
   assert.ok(kinds.indexOf('reasoning-delta') < kinds.indexOf('text-delta'))
 })
 
-await check('thinking steps deduplicate adjacent and cyclic upstream repeats across frames', async () => {
+await check('thinking steps deduplicate adjacent, cyclic, and combined-summary upstream repeats across frames', async () => {
   const chunks = await framesOf([[
     frameWith('', ['Step A', 'Step A', ' Step A ', 'Step B']),
     frameWith('', ['Step A', 'Step A', 'Step B', 'Step A', 'Step B']),
-    frameWith('the answer itself is long enough to stream', ['Step A', 'Step B', 'Step A', 'Step B', 'Step C']),
+    frameWith('', ['Step A', 'Step B', 'Step A\n\nStep B']),
+    frameWith('the answer itself is long enough to stream', ['Step A', 'Step B', 'Step A\r\n\r\nStep B\n\nStep C']),
   ]])
   const reasoning = chunks.filter((chunk) => chunk.type === 'reasoning-delta').map((chunk) => chunk.text).join('')
   assert.equal(reasoning, 'Step A\n\nStep B\n\nStep C')

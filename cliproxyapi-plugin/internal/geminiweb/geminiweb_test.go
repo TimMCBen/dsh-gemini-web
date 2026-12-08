@@ -23,7 +23,7 @@ func TestFrameScannerAndExtractors(t *testing.T) {
 				c := make([]any, 38)
 				c[0] = "rc_789"
 				c[1] = []any{"Hello world\nhttps://googleusercontent.com/img/abc123\n\nDone!"}
-				c[37] = []any{nil, []any{[]any{"Step 1"}, []any{"Step 1"}, []any{"Step 2"}}}
+				c[37] = []any{nil, []any{[]any{"Step 1"}, []any{"Step 1"}, []any{"Step 2"}, []any{"Step 1\n\nStep 2"}}}
 				return c
 			}(),
 		},

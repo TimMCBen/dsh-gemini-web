@@ -11,7 +11,8 @@ var (
 	cardContentRE = regexp.MustCompile(`^\s*https?://googleusercontent\.com/card_content/[\w-]+`)
 	artifactURLRE = regexp.MustCompile(`[ \t]*https?://googleusercontent\.com/[\w-]+/[\w-]+(?:\?[^\s]*)?[ \t]*\n*`)
 	multiNewlineRE = regexp.MustCompile(`\n{3,}`)
-	apologyRE = regexp.MustCompile(`(?i)encountering an error|encountered an error|having a hard time fulfilling|something went wrong[.,]? please try your request again|作为(?:一个)?语言模型|只是一个(?:文本|语言)\s*AI|(?:无法|没法)提供这(?:方面|类)的帮助`)
+	blankLineRE    = regexp.MustCompile(`\r?\n\s*\r?\n`)
+	apologyRE      = regexp.MustCompile(`(?i)encountering an error|encountered an error|having a hard time fulfilling|something went wrong[.,]? please try your request again|作为(?:一个)?语言模型|只是一个(?:文本|语言)\s*AI|(?:无法|没法)提供这(?:方面|类)的帮助`)
 	flaggedWordRE = regexp.MustCompile(`【([^】]{1,40})】`)
 	bardErrorInfoRE = regexp.MustCompile(`BardErrorInfo[^\[]*\[(\d+)[^"]*"([^"]+)"`)
 )
@@ -98,19 +99,21 @@ func StepsOf(cand []any) string {
 		if !ok || len(tuple) == 0 {
 			continue
 		}
-		title, ok := tuple[0].(string)
+		raw, ok := tuple[0].(string)
 		if !ok {
 			continue
 		}
-		title = strings.TrimSpace(title)
-		if title == "" {
-			continue
+		for _, part := range blankLineRE.Split(raw, -1) {
+			title := strings.TrimSpace(part)
+			if title == "" {
+				continue
+			}
+			if _, dup := seen[title]; dup {
+				continue
+			}
+			seen[title] = struct{}{}
+			out = append(out, title)
 		}
-		if _, dup := seen[title]; dup {
-			continue
-		}
-		seen[title] = struct{}{}
-		out = append(out, title)
 	}
 	return strings.Join(out, "\n\n")
 }
