@@ -20,7 +20,7 @@ jobs:
         include:
           - os: ubuntu-latest
             ext: so
-          - os: macos-14
+          - os: macos-latest
             ext: dylib
           - os: windows-latest
             ext: dll

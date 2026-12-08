@@ -54,14 +54,14 @@ jobs:
             ext: so
             cc: aarch64-linux-gnu-gcc
             cgo_cflags: '-march=armv8-a'
-          - runner: macos-14
+          - runner: macos-latest
             goos: darwin
             goarch: arm64
             ext: dylib
             cc: clang
             cgo_cflags: '-arch arm64 -march=armv8-a'
             cgo_ldflags: '-arch arm64'
-          - runner: macos-14
+          - runner: macos-latest
             goos: darwin
             goarch: amd64
             ext: dylib
