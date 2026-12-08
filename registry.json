@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "plugins": [
+    {
+      "id": "gemini-web",
+      "name": "Gemini-Web Provider",
+      "description": "Call Gemini-Web models (gemini-auto, gemini-hydrogen, gemini-neon) natively through CLIProxyAPI without Node.js or a local proxy port.",
+      "author": "dawn2766",
+      "version": "0.1.0",
+      "repository": "https://github.com/dawn2766/dsh-gemini-web",
+      "homepage": "https://github.com/dawn2766/dsh-gemini-web/tree/main/cliproxyapi-plugin",
+      "license": "MIT",
+      "tags": [
+        "provider",
+        "gemini"
+      ],
+      "install": {
+        "type": "direct",
+        "artifacts": []
+      }
+    }
+  ]
+}

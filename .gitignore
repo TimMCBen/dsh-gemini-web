@@ -11,3 +11,6 @@ state.json
 *.credentials.yaml
 *.err.log
 *.out.log
+
+# CLIProxyAPI native plugin build outputs
+cliproxyapi-plugin/dist/

@@ -1,0 +1,404 @@
+package geminiweb
+
+import (
+	"encoding/json"
+	"net/url"
+	"regexp"
+	"strings"
+	"unicode"
+)
+
+const (
+	// HoldBackChars is the minimum prose length buffered before streaming starts,
+	// so tool JSON envelopes and canned apologies never leak as text.
+	HoldBackChars = 40
+
+	ThreadedToolsReminder = `To call a tool, reply with ONLY {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} (escape quotes/newlines in JSON strings); otherwise reply in prose.`
+
+	MalformedEnvelopeRetryPrompt = `Your previous response attempted a tool call but was not valid JSON. Reply with ONLY a valid JSON object matching {"tool_calls":[{"name":"<tool name>","arguments":{...}}]} with properly escaped backslashes (\\), quotes (\"), and newlines (\n), or answer in plain prose.`
+
+	InvalidURLRetryPrompt = `Your previous tool call contained a redacted "[invalid URL]" placeholder. Re-emit ONLY the valid {"tool_calls":[...]} JSON object, escaping dots in URLs/hostnames as \u002e and colons as \u003a if needed so the site does not redact them.`
+)
+
+// ToolDef is a normalized tool definition from OpenAI chat completions.
+type ToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+// ParsedToolCall is one validated tool call extracted from Gemini-Web's answer.
+type ParsedToolCall struct {
+	Name      string
+	Arguments map[string]any
+}
+
+var (
+	brokenEnvelopeRE = regexp.MustCompile(`(?s)^\s*(?:` + "```" + `(?:json)?\s*)?\{\s*(?:"tool_calls"\s*:|"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:)`) 
+	fencedBlockRE    = regexp.MustCompile(`(?s)` + "```" + `(?:json)?\s*\n(.*?)\n?` + "```")
+	mdAutoLinkRE     = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^)\s]+)\)`)
+	trailingCommaRE  = regexp.MustCompile(`,(\s*[}\]])`)
+)
+
+// ToolsPreamble builds the prompt head instructing Gemini-Web how to emit tool calls.
+func ToolsPreamble(tools []ToolDef) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("You can call these tools:\n")
+	for _, t := range tools {
+		raw, err := json.Marshal(t)
+		if err != nil {
+			continue
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	b.WriteString(`
+When you need a tool, reply with ONLY a JSON object in this exact shape and nothing else:
+{"tool_calls":[{"name":"<tool name>","arguments":{...}}]}
+You may batch multiple independent calls in one tool_calls array. Escape backslashes as \\, double quotes as \", and newlines as \n inside JSON string values.
+If no tool is needed, answer normally in prose. Never mix prose with the JSON envelope.`)
+	return b.String()
+}
+
+// MayBeEnvelope reports whether an in-progress answer prefix might still be a
+// JSON tool envelope (bare or fenced), so streaming should stay held back.
+func MayBeEnvelope(text string) bool {
+	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
+	if trimmed == "" {
+		return true
+	}
+	if trimmed[0] == '{' {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "```") {
+		rest := trimmed[3:]
+		nl := strings.IndexByte(rest, '\n')
+		if nl < 0 {
+			lang := strings.ToLower(strings.TrimSpace(rest))
+			return lang == "" || strings.HasPrefix("json", lang)
+		}
+		lang := strings.ToLower(strings.TrimSpace(rest[:nl]))
+		return lang == "" || lang == "json"
+	}
+	return false
+}
+
+// LooksLikeBrokenEnvelope reports whether a non-parsed answer looks like a
+// malformed tool-call JSON attempt.
+func LooksLikeBrokenEnvelope(text string) bool {
+	return brokenEnvelopeRE.MatchString(text)
+}
+
+type objSlice struct {
+	start int
+	end   int
+	raw   string
+}
+
+func objectSlices(text string) []objSlice {
+	var out []objSlice
+	depth := 0
+	start := -1
+	inStr := false
+	esc := false
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if start < 0 {
+			if c == '{' {
+				start = i
+				depth = 1
+				inStr = false
+				esc = false
+			}
+			continue
+		}
+		if inStr {
+			if esc {
+				esc = false
+				continue
+			}
+			if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				out = append(out, objSlice{start: start, end: i + 1, raw: text[start : i+1]})
+				start = -1
+			}
+		}
+	}
+	return out
+}
+
+// RepairJSON fixes common LLM JSON glitches (raw newlines/tabs, lone backslashes,
+// trailing commas) inside JSON payloads.
+func RepairJSON(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw) + 16)
+	inStr := false
+	esc := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inStr {
+			if c == '"' {
+				inStr = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if esc {
+			switch c {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u':
+				b.WriteByte('\\')
+				b.WriteByte(c)
+			default:
+				// Double-escape lone invalid backslashes (e.g. Windows paths).
+				b.WriteString("\\\\")
+				b.WriteByte(c)
+			}
+			esc = false
+			continue
+		}
+		switch c {
+		case '\\':
+			esc = true
+		case '"':
+			inStr = false
+			b.WriteByte(c)
+		case '\n':
+			b.WriteString("\\n")
+		case '\r':
+			b.WriteString("\\r")
+		case '\t':
+			b.WriteString("\\t")
+		default:
+			b.WriteByte(c)
+		}
+	}
+	if esc {
+		b.WriteString("\\\\")
+	}
+	return trailingCommaRE.ReplaceAllString(b.String(), "$1")
+}
+
+func unmarshalLooseObject(raw string) (map[string]any, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err == nil && obj != nil {
+		return obj, true
+	}
+	repaired := RepairJSON(raw)
+	if err := json.Unmarshal([]byte(repaired), &obj); err == nil && obj != nil {
+		return obj, true
+	}
+	return nil, false
+}
+
+func unwrapOuterFence(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	nl := strings.IndexByte(trimmed, '\n')
+	if nl < 0 {
+		return trimmed
+	}
+	rest := trimmed[nl+1:]
+	if strings.HasSuffix(rest, "```") {
+		return strings.TrimSpace(rest[:len(rest)-3])
+	}
+	return trimmed
+}
+
+// ParseToolCalls extracts and validates tool calls from Gemini-Web's response.
+func ParseToolCalls(text string, allowed map[string]bool, streamedLen int) ([]ParsedToolCall, bool) {
+	if len(allowed) == 0 {
+		return nil, false
+	}
+
+	// 1. Whole-answer check (bare or outer-fenced).
+	whole := unwrapOuterFence(text)
+	if strings.HasPrefix(whole, "{") {
+		if obj, ok := unmarshalLooseObject(whole); ok {
+			if calls, ok := extractValidatedCalls(obj, allowed, true); ok {
+				return calls, true
+			}
+		}
+	}
+
+	// 2. Fenced JSON blocks.
+	trimmedAll := strings.TrimSpace(text)
+	fenceMatches := fencedBlockRE.FindAllStringSubmatchIndex(text, -1)
+	for i := len(fenceMatches) - 1; i >= 0; i-- {
+		m := fenceMatches[i]
+		inner := strings.TrimSpace(text[m[2]:m[3]])
+		if !strings.HasPrefix(inner, "{") {
+			continue
+		}
+		atTail := strings.TrimSpace(text[m[1]:]) == ""
+		if !atTail && len(trimmedAll) > 0 {
+			continue
+		}
+		if streamedLen > 200 {
+			continue
+		}
+		if obj, ok := unmarshalLooseObject(inner); ok {
+			if calls, ok := extractValidatedCalls(obj, allowed, false); ok {
+				return calls, true
+			}
+		}
+	}
+
+	// 3. Balanced {...} slices near tail.
+	slices := objectSlices(text)
+	for i := len(slices) - 1; i >= 0; i-- {
+		sl := slices[i]
+		atTail := strings.TrimSpace(text[sl.end:]) == ""
+		isWhole := strings.TrimSpace(text[:sl.start]) == "" && atTail
+		if !isWhole && (!atTail || streamedLen > 200) {
+			continue
+		}
+		if obj, ok := unmarshalLooseObject(sl.raw); ok {
+			if calls, ok := extractValidatedCalls(obj, allowed, isWhole); ok {
+				return calls, true
+			}
+		}
+	}
+
+	return nil, false
+}
+
+func extractValidatedCalls(obj map[string]any, allowed map[string]bool, allowBare bool) ([]ParsedToolCall, bool) {
+	if rawList, exists := obj["tool_calls"]; exists {
+		arr, ok := rawList.([]any)
+		if !ok || len(arr) == 0 {
+			return nil, false
+		}
+		calls := make([]ParsedToolCall, 0, len(arr))
+		for _, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			call, ok := parseOneCall(m, allowed)
+			if !ok {
+				return nil, false
+			}
+			calls = append(calls, call)
+		}
+		return calls, true
+	}
+	if allowBare {
+		if call, ok := parseOneCall(obj, allowed); ok {
+			return []ParsedToolCall{call}, true
+		}
+	}
+	return nil, false
+}
+
+func parseOneCall(m map[string]any, allowed map[string]bool) (ParsedToolCall, bool) {
+	name, ok := m["name"].(string)
+	if !ok || !allowed[name] {
+		return ParsedToolCall{}, false
+	}
+	var args map[string]any
+	switch v := m["arguments"].(type) {
+	case nil:
+		args = map[string]any{}
+	case map[string]any:
+		args = v
+	case string:
+		parsed, ok := unmarshalLooseObject(v)
+		if !ok {
+			return ParsedToolCall{}, false
+		}
+		args = parsed
+	default:
+		return ParsedToolCall{}, false
+	}
+	return ParsedToolCall{Name: name, Arguments: sanitizeValue(args).(map[string]any)}, true
+}
+
+// sanitizeValue unwraps Gemini-Web's server-side Markdown auto-links and /search?q= wrappers.
+func sanitizeValue(v any) any {
+	switch val := v.(type) {
+	case string:
+		return sanitizeString(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = sanitizeValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[k] = sanitizeValue(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func sanitizeString(s string) string {
+	if !strings.Contains(s, "](") && !strings.Contains(s, "/search?q=") {
+		return s
+	}
+	s = mdAutoLinkRE.ReplaceAllStringFunc(s, func(match string) string {
+		sub := mdAutoLinkRE.FindStringSubmatch(match)
+		if len(sub) != 3 {
+			return match
+		}
+		label, href := sub[1], sub[2]
+		if unwrapped, ok := unwrapSearchURL(href); ok {
+			if label == unwrapped || label == href {
+				return unwrapped
+			}
+			return "[" + label + "](" + unwrapped + ")"
+		}
+		if label == href {
+			return href
+		}
+		return match
+	})
+	if unwrapped, ok := unwrapSearchURL(s); ok {
+		return unwrapped
+	}
+	return s
+}
+
+func unwrapSearchURL(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Path != "/search" {
+		return "", false
+	}
+	q := u.Query().Get("q")
+	if strings.HasPrefix(q, "http:"+"//") || strings.HasPrefix(q, "https:"+"//") {
+		return q, true
+	}
+	return "", false
+}
+
+// HasInvalidURLPlaceholder reports whether any string in parsed tool calls contains "[invalid URL]".
+func HasInvalidURLPlaceholder(calls []ParsedToolCall) bool {
+	for _, c := range calls {
+		raw, err := json.Marshal(c.Arguments)
+		if err == nil && strings.Contains(string(raw), "[invalid URL]") {
+			return true
+		}
+	}
+	return false
+}

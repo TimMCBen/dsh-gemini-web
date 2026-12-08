@@ -1,0 +1,720 @@
+package geminiweb
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	MaxCarSwitches = 3
+	ApologyRetries = 1
+	MaxMaskRetries = 3
+	MaxThreadTurns = 200
+
+	DefaultContextWindow = 400000
+	DefaultMaxTokens     = 128000
+)
+
+// ChatMessage is an OpenAI-compatible chat message.
+type ChatMessage struct {
+	Role       string         `json:"role"`
+	Content    any            `json:"content"`
+	Name       string         `json:"name,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+	ToolCalls  []ChatToolCall `json:"tool_calls,omitempty"`
+}
+
+// ChatToolCall is an OpenAI-compatible tool call object.
+type ChatToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function ChatToolFunction `json:"function"`
+}
+
+// ChatToolFunction holds the function name and JSON-encoded arguments.
+type ChatToolFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// OpenAITool is an OpenAI tool specification.
+type OpenAITool struct {
+	Type     string           `json:"type"`
+	Function *OpenAIFuncSpec  `json:"function,omitempty"`
+	Name     string           `json:"name,omitempty"`
+	Desc     string           `json:"description,omitempty"`
+	Params   map[string]any   `json:"parameters,omitempty"`
+}
+
+// OpenAIFuncSpec is the nested function definition inside an OpenAI tool.
+type OpenAIFuncSpec struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+// ChatRequest is the subset of OpenAI /v1/chat/completions we handle.
+type ChatRequest struct {
+	Model           string        `json:"model"`
+	Messages        []ChatMessage `json:"messages"`
+	Tools           []OpenAITool  `json:"tools,omitempty"`
+	Stream          bool          `json:"stream,omitempty"`
+	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
+	User            string        `json:"user,omitempty"`
+}
+
+// RawAttachment is an inline binary attachment decoded from a data URL.
+type RawAttachment struct {
+	Data      []byte
+	MediaType string
+	Filename  string
+}
+
+// ChatResult is the completed result of one Gemini-Web turn.
+type ChatResult struct {
+	ID        string
+	Model     string
+	Reasoning string
+	Content   string
+	ToolCalls []ChatToolCall
+	Created   int64
+}
+
+// StreamCallbacks receives incremental OpenAI-ready deltas.
+type StreamCallbacks struct {
+	OnReasoning func(delta string)
+	OnContent   func(delta string)
+}
+
+type threadEntry struct {
+	CarID          string
+	Conv           string
+	Resp           string
+	Head           string
+	MsgCount       int
+	HistoryHash    string
+	LastAssistHash string
+	Turns          int
+	UpdatedAt      time.Time
+}
+
+// Adapter bridges OpenAI chat completion requests to Gemini-Web's StreamGenerate RPC.
+type Adapter struct {
+	Client   *SiteClient
+	Sessions *SessionManager
+	Language string
+
+	mu      sync.Mutex
+	threads map[string]*threadEntry
+}
+
+// NewAdapter constructs an Adapter.
+func NewAdapter(client *SiteClient, sessions *SessionManager, language string) *Adapter {
+	if strings.TrimSpace(language) == "" {
+		language = "zh-CN"
+	}
+	return &Adapter{
+		Client:   client,
+		Sessions: sessions,
+		Language: language,
+		threads:  make(map[string]*threadEntry),
+	}
+}
+
+// Complete runs a full Gemini-Web turn with session healing, car failover, and tool parsing.
+func (a *Adapter) Complete(ctx context.Context, req ChatRequest, cb StreamCallbacks) (*ChatResult, error) {
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = "gemini-auto"
+	}
+	tools, allowedTools := normalizeTools(req.Tools)
+	sysPrompt, nonSys := splitSystemAndMessages(req.Messages)
+	head := buildHead(tools, sysPrompt)
+	threadKey := computeThreadKey(req.User, nonSys)
+
+	var (
+		carSwitches  = 0
+		authRetried  = false
+		transRetried = false
+		threadDead   = false
+		apologyCount = 0
+		maskRetries  = 0
+		flaggedWords []string
+		forceReplay  = false
+	)
+
+	for {
+		sess, err := a.Sessions.Get(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		var activeThread *threadEntry
+		if !forceReplay && threadKey != "" {
+			activeThread = a.matchThread(threadKey, sess.CarID, head, nonSys)
+		}
+
+		var promptText string
+		var rawAtts []RawAttachment
+		conv, respID := "", ""
+		if activeThread != nil {
+			conv = activeThread.Conv
+			respID = activeThread.Resp
+			freshText, atts := formatFreshMessages(nonSys)
+			if len(tools) > 0 {
+				promptText = ThreadedToolsReminder + "\n\n" + freshText
+			} else {
+				promptText = freshText
+			}
+			rawAtts = atts
+		} else {
+			replayText, atts := formatFullReplay(head, nonSys)
+			promptText = replayText
+			rawAtts = atts
+		}
+
+		if len(flaggedWords) > 0 {
+			promptText = MaskWords(promptText, flaggedWords)
+		}
+
+		var uploaded []UploadedAttachment
+		if len(rawAtts) > 0 {
+			uploaded = make([]UploadedAttachment, 0, len(rawAtts))
+			var uploadErr error
+			for _, att := range rawAtts {
+				u, uerr := a.Client.UploadMedia(ctx, sess.Base, sess.Cookies, att.Data, att.Filename, att.MediaType)
+				if uerr != nil {
+					uploadErr = uerr
+					break
+				}
+				uploaded = append(uploaded, u)
+			}
+			if uploadErr != nil {
+				gwErr, ok := AsError(uploadErr)
+				if ok && gwErr.Code == CodeAuth && !authRetried {
+					authRetried = true
+					a.Sessions.Invalidate(true)
+					continue
+				}
+				if ok && (gwErr.Code == CodeRateLimit || gwErr.Code == CodeServer) && carSwitches < MaxCarSwitches {
+					carSwitches++
+					a.Sessions.DropCar(sess.CarID, TransientCarTTL)
+					forceReplay = true
+					continue
+				}
+				return nil, uploadErr
+			}
+		}
+
+		var (
+			emittedSteps string
+			emittedText  string
+			holding      = true
+			hasTools     = len(tools) > 0
+		)
+
+		onGrow := func(upd StreamUpdate) {
+			if len(upd.Steps) > len(emittedSteps) && strings.HasPrefix(upd.Steps, emittedSteps) {
+				delta := upd.Steps[len(emittedSteps):]
+				emittedSteps = upd.Steps
+				if cb.OnReasoning != nil && delta != "" {
+					cb.OnReasoning(delta)
+				}
+			}
+			if upd.Text == "" {
+				return
+			}
+			if holding {
+				if len(upd.Text) < HoldBackChars {
+					return
+				}
+				if (hasTools && MayBeEnvelope(upd.Text)) || IsApology(upd.Text) {
+					return
+				}
+				holding = false
+			}
+			if len(upd.Text) > len(emittedText) && strings.HasPrefix(upd.Text, emittedText) {
+				delta := upd.Text[len(emittedText):]
+				emittedText = upd.Text
+				if cb.OnContent != nil && delta != "" {
+					cb.OnContent(delta)
+				}
+			}
+		}
+
+		streamRes, err := a.Client.StreamGenerate(ctx, StreamGenerateRequest{
+			Base:        sess.Base,
+			Cookies:     sess.Cookies,
+			Tokens:      sess.Tokens,
+			Prompt:      promptText,
+			Model:       model,
+			Level:       req.ReasoningEffort,
+			Language:    a.Language,
+			Conv:        conv,
+			Resp:        respID,
+			Attachments: uploaded,
+			OnGrow:      onGrow,
+		})
+		if err != nil {
+			if emittedText != "" {
+				return nil, err
+			}
+			gwErr, ok := AsError(err)
+			if !ok {
+				return nil, err
+			}
+			switch gwErr.Code {
+			case CodeContentRefused:
+				if len(gwErr.FlaggedWords) > 0 && maskRetries < MaxMaskRetries {
+					maskRetries++
+					flaggedWords = append(flaggedWords, gwErr.FlaggedWords...)
+					continue
+				}
+				return nil, err
+			case CodeAuth:
+				if !authRetried {
+					authRetried = true
+					a.Sessions.Invalidate(true)
+					forceReplay = true
+					continue
+				}
+				return nil, err
+			case CodeQuota:
+				if carSwitches < MaxCarSwitches {
+					carSwitches++
+					a.Sessions.DropCar(sess.CarID, QuotaCarTTL)
+					forceReplay = true
+					continue
+				}
+				return nil, err
+			case CodeRateLimit:
+				if carSwitches < MaxCarSwitches {
+					carSwitches++
+					a.Sessions.DropCar(sess.CarID, TransientCarTTL)
+					forceReplay = true
+					continue
+				}
+				return nil, err
+			case CodeServer:
+				if gwErr.UpstreamCode == UpstreamCodeThreadDead && activeThread != nil && !threadDead {
+					threadDead = true
+					a.dropThread(threadKey)
+					forceReplay = true
+					continue
+				}
+				if gwErr.Retryable && carSwitches < MaxCarSwitches {
+					carSwitches++
+					a.Sessions.DropCar(sess.CarID, DeadCarTTL)
+					forceReplay = true
+					continue
+				}
+				return nil, err
+			case CodeTimeout, CodeTransport, CodeEmpty:
+				if !transRetried {
+					transRetried = true
+					continue
+				}
+				if carSwitches < MaxCarSwitches {
+					carSwitches++
+					transRetried = false
+					a.Sessions.DropCar(sess.CarID, TransientCarTTL)
+					forceReplay = true
+					continue
+				}
+				return nil, err
+			default:
+				return nil, err
+			}
+		}
+
+		a.Sessions.UpdateCookies(sess.CarID, streamRes.Cookies)
+
+		// Check tool calls before flushing held-back text.
+		var parsedCalls []ParsedToolCall
+		var hasCalls bool
+		if hasTools {
+			parsedCalls, hasCalls = ParseToolCalls(streamRes.Text, allowedTools, len(emittedText))
+		}
+
+		// One-shot corrective retry on broken tool envelope or [invalid URL] redaction.
+		if hasTools && emittedText == "" && streamRes.Conv != "" && streamRes.Resp != "" {
+			var retryPrompt string
+			if !hasCalls && LooksLikeBrokenEnvelope(streamRes.Text) {
+				if strings.Contains(streamRes.Text, "[invalid URL]") {
+					retryPrompt = InvalidURLRetryPrompt
+				} else {
+					retryPrompt = MalformedEnvelopeRetryPrompt
+				}
+			} else if hasCalls && HasInvalidURLPlaceholder(parsedCalls) && !strings.Contains(promptText, "[invalid URL]") {
+				retryPrompt = InvalidURLRetryPrompt
+			}
+			if retryPrompt != "" {
+				if retryRes, rerr := a.Client.StreamGenerate(ctx, StreamGenerateRequest{
+					Base:     sess.Base,
+					Cookies:  streamRes.Cookies,
+					Tokens:   sess.Tokens,
+					Prompt:   retryPrompt,
+					Model:    model,
+					Level:    req.ReasoningEffort,
+					Language: a.Language,
+					Conv:     streamRes.Conv,
+					Resp:     streamRes.Resp,
+				}); rerr == nil && retryRes != nil {
+					streamRes = retryRes
+					a.Sessions.UpdateCookies(sess.CarID, streamRes.Cookies)
+					parsedCalls, hasCalls = ParseToolCalls(streamRes.Text, allowedTools, 0)
+				}
+			}
+		}
+
+		// Canned apology recovery (only when nothing has streamed yet and no tool call parsed).
+		if !hasCalls && emittedText == "" && IsApology(streamRes.Text) {
+			if apologyCount < ApologyRetries {
+				apologyCount++
+				continue
+			}
+			if carSwitches < MaxCarSwitches {
+				carSwitches++
+				apologyCount = 0
+				a.Sessions.DropCar(sess.CarID, DeadCarTTL)
+				forceReplay = true
+				continue
+			}
+			return nil, &Error{Code: CodeServer, Message: "upstream returned canned apology", Retryable: true}
+		}
+
+		// Flush remaining reasoning & text if not a tool-call turn.
+		if len(streamRes.Steps) > len(emittedSteps) && strings.HasPrefix(streamRes.Steps, emittedSteps) {
+			if cb.OnReasoning != nil {
+				cb.OnReasoning(streamRes.Steps[len(emittedSteps):])
+			}
+		}
+
+		result := &ChatResult{
+			ID:        "chatcmpl-" + strings.ReplaceAll(newUUID(), "-", "")[:24],
+			Model:     model,
+			Reasoning: streamRes.Steps,
+			Created:   time.Now().Unix(),
+		}
+
+		if hasCalls {
+			result.ToolCalls = make([]ChatToolCall, 0, len(parsedCalls))
+			for i, pc := range parsedCalls {
+				argBytes, _ := json.Marshal(pc.Arguments)
+				result.ToolCalls = append(result.ToolCalls, ChatToolCall{
+					ID:   fmt.Sprintf("call_%s_%d", strings.ReplaceAll(newUUID(), "-", "")[:12], i),
+					Type: "function",
+					Function: ChatToolFunction{
+						Name:      pc.Name,
+						Arguments: string(argBytes),
+					},
+				})
+			}
+		} else {
+			result.Content = streamRes.Text
+			if len(streamRes.Text) > len(emittedText) && strings.HasPrefix(streamRes.Text, emittedText) {
+				if cb.OnContent != nil {
+					cb.OnContent(streamRes.Text[len(emittedText):])
+				}
+			}
+		}
+
+		if threadKey != "" && streamRes.Conv != "" && streamRes.Resp != "" {
+			a.saveThread(threadKey, sess.CarID, streamRes.Conv, streamRes.Resp, head, nonSys, result)
+		}
+		return result, nil
+	}
+}
+
+func normalizeTools(tools []OpenAITool) ([]ToolDef, map[string]bool) {
+	if len(tools) == 0 {
+		return nil, nil
+	}
+	defs := make([]ToolDef, 0, len(tools))
+	allowed := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		var name, desc string
+		var params map[string]any
+		if t.Function != nil && strings.TrimSpace(t.Function.Name) != "" {
+			name = strings.TrimSpace(t.Function.Name)
+			desc = t.Function.Description
+			params = t.Function.Parameters
+		} else if strings.TrimSpace(t.Name) != "" {
+			name = strings.TrimSpace(t.Name)
+			desc = t.Desc
+			params = t.Params
+		}
+		if name == "" || allowed[name] {
+			continue
+		}
+		allowed[name] = true
+		defs = append(defs, ToolDef{Name: name, Description: desc, Parameters: params})
+	}
+	return defs, allowed
+}
+
+func splitSystemAndMessages(msgs []ChatMessage) (string, []ChatMessage) {
+	var sysParts []string
+	var rest []ChatMessage
+	for _, m := range msgs {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "system" || role == "developer" {
+			text, _ := extractMessageContent(m.Content)
+			if strings.TrimSpace(text) != "" {
+				sysParts = append(sysParts, strings.TrimSpace(text))
+			}
+			continue
+		}
+		rest = append(rest, m)
+	}
+	return strings.Join(sysParts, "\n\n"), rest
+}
+
+func buildHead(tools []ToolDef, sysPrompt string) string {
+	var parts []string
+	if p := ToolsPreamble(tools); p != "" {
+		parts = append(parts, p)
+	}
+	if strings.TrimSpace(sysPrompt) != "" {
+		parts = append(parts, strings.TrimSpace(sysPrompt))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func extractMessageContent(content any) (string, []RawAttachment) {
+	switch v := content.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return v, nil
+	case []any:
+		var texts []string
+		var atts []RawAttachment
+		for idx, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := m["type"].(string)
+			switch typ {
+			case "text", "input_text":
+				if s, ok := m["text"].(string); ok && s != "" {
+					texts = append(texts, s)
+				}
+			case "image_url", "input_image":
+				var rawURL string
+				switch iu := m["image_url"].(type) {
+				case string:
+					rawURL = iu
+				case map[string]any:
+					rawURL, _ = iu["url"].(string)
+				}
+				if att, ok := decodeDataURL(rawURL, idx); ok {
+					atts = append(atts, att)
+				}
+			}
+		}
+		return strings.Join(texts, "\n"), atts
+	default:
+		raw, _ := json.Marshal(v)
+		return string(raw), nil
+	}
+}
+
+func decodeDataURL(raw string, idx int) (RawAttachment, bool) {
+	if !strings.HasPrefix(raw, "data:") {
+		return RawAttachment{}, false
+	}
+	comma := strings.IndexByte(raw, ',')
+	if comma < 0 {
+		return RawAttachment{}, false
+	}
+	meta := raw[5:comma]
+	payload := raw[comma+1:]
+	if !strings.Contains(meta, ";base64") {
+		return RawAttachment{}, false
+	}
+	mediaType := strings.SplitN(meta, ";", 2)[0]
+	if mediaType == "" {
+		mediaType = "image/png"
+	}
+	data, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil || len(data) == 0 {
+		return RawAttachment{}, false
+	}
+	ext := "bin"
+	if slash := strings.IndexByte(mediaType, '/'); slash >= 0 && slash+1 < len(mediaType) {
+		ext = strings.SplitN(mediaType[slash+1:], "+", 2)[0]
+		if ext == "jpeg" {
+			ext = "jpg"
+		}
+	}
+	return RawAttachment{
+		Data:      data,
+		MediaType: mediaType,
+		Filename:  fmt.Sprintf("image-%d.%s", idx+1, ext),
+	}, true
+}
+
+func formatMessageLine(m ChatMessage) (string, []RawAttachment) {
+	text, atts := extractMessageContent(m.Content)
+	role := strings.ToLower(strings.TrimSpace(m.Role))
+	switch role {
+	case "assistant":
+		var parts []string
+		if strings.TrimSpace(text) != "" {
+			parts = append(parts, "Assistant: "+text)
+		}
+		for _, tc := range m.ToolCalls {
+			parts = append(parts, fmt.Sprintf("Assistant called %s [%s] (%s)", tc.Function.Name, tc.ID, tc.Function.Arguments))
+		}
+		return strings.Join(parts, "\n"), nil
+	case "tool":
+		label := "Tool result"
+		if m.Name != "" {
+			label += " from " + m.Name
+		}
+		if m.ToolCallID != "" {
+			label += " (" + m.ToolCallID + ")"
+		}
+		return label + ":\n" + text, atts
+	default:
+		return "User: " + text, atts
+	}
+}
+
+func formatFullReplay(head string, msgs []ChatMessage) (string, []RawAttachment) {
+	var sections []string
+	if head != "" {
+		sections = append(sections, head)
+	}
+	var atts []RawAttachment
+	if len(msgs) == 1 && strings.ToLower(strings.TrimSpace(msgs[0].Role)) == "user" {
+		text, a := extractMessageContent(msgs[0].Content)
+		atts = append(atts, a...)
+		sections = append(sections, text)
+	} else {
+		var lines []string
+		for _, m := range msgs {
+			line, a := formatMessageLine(m)
+			atts = append(atts, a...)
+			if line != "" {
+				lines = append(lines, line)
+			}
+		}
+		if len(lines) > 0 {
+			sections = append(sections, strings.Join(lines, "\n\n"))
+		}
+	}
+	return strings.Join(sections, "\n\n"), atts
+}
+
+func formatFreshMessages(msgs []ChatMessage) (string, []RawAttachment) {
+	lastAssist := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "assistant" {
+			lastAssist = i
+			break
+		}
+	}
+	fresh := msgs[lastAssist+1:]
+	var lines []string
+	var atts []RawAttachment
+	for _, m := range fresh {
+		if len(fresh) == 1 && strings.ToLower(strings.TrimSpace(m.Role)) == "user" {
+			text, a := extractMessageContent(m.Content)
+			atts = append(atts, a...)
+			return text, atts
+		}
+		line, a := formatMessageLine(m)
+		atts = append(atts, a...)
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n\n"), atts
+}
+
+func computeThreadKey(user string, msgs []ChatMessage) string {
+	if strings.TrimSpace(user) != "" {
+		return "user:" + strings.TrimSpace(user)
+	}
+	for _, m := range msgs {
+		if strings.ToLower(strings.TrimSpace(m.Role)) == "user" {
+			text, _ := extractMessageContent(m.Content)
+			sum := sha256.Sum256([]byte(text))
+			return hex.EncodeToString(sum[:])[:32]
+		}
+	}
+	return ""
+}
+
+func hashMessages(msgs []ChatMessage) string {
+	raw, _ := json.Marshal(msgs)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])[:32]
+}
+
+func (a *Adapter) matchThread(key, carID, head string, msgs []ChatMessage) *threadEntry {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	entry, ok := a.threads[key]
+	if !ok {
+		return nil
+	}
+	if entry.CarID != carID || entry.Head != head || entry.Turns >= MaxThreadTurns || time.Since(entry.UpdatedAt) > SessionTTL {
+		return nil
+	}
+	if len(msgs) <= entry.MsgCount {
+		return nil
+	}
+	// Verify prior history prefix matches the messages seen when the thread was saved.
+	lastAssist := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if strings.ToLower(strings.TrimSpace(msgs[i].Role)) == "assistant" {
+			lastAssist = i
+			break
+		}
+	}
+	if lastAssist < 0 || lastAssist != entry.MsgCount {
+		return nil
+	}
+	if hashMessages(msgs[:lastAssist]) != entry.HistoryHash {
+		return nil
+	}
+	return entry
+}
+
+func (a *Adapter) saveThread(key, carID, conv, respID, head string, msgs []ChatMessage, res *ChatResult) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	turns := 1
+	if prev, ok := a.threads[key]; ok && prev.Conv == conv {
+		turns = prev.Turns + 1
+	}
+	assistMsg := ChatMessage{Role: "assistant", Content: res.Content, ToolCalls: res.ToolCalls}
+	a.threads[key] = &threadEntry{
+		CarID:          carID,
+		Conv:           conv,
+		Resp:           respID,
+		Head:           head,
+		MsgCount:       len(msgs),
+		HistoryHash:    hashMessages(msgs),
+		LastAssistHash: hashMessages([]ChatMessage{assistMsg}),
+		Turns:          turns,
+		UpdatedAt:      time.Now(),
+	}
+}
+
+func (a *Adapter) dropThread(key string) {
+	a.mu.Lock()
+	delete(a.threads, key)
+	a.mu.Unlock()
+}

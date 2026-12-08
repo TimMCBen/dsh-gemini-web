@@ -1,0 +1,198 @@
+package geminiweb
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestFrameScannerAndExtractors(t *testing.T) {
+	payload := []any{
+		nil,
+		[]any{"c_123", "r_456"},
+		nil,
+		nil,
+		[]any{
+			func() []any {
+				c := make([]any, 38)
+				c[0] = "rc_789"
+				c[1] = []any{"Hello world\nhttps://googleusercontent.com/img/abc123\n\nDone!"}
+				c[37] = []any{nil, []any{[]any{"Step 1"}, []any{"Step 1"}, []any{"Step 2"}}}
+				return c
+			}(),
+		},
+	}
+	innerBytes, _ := json.Marshal(payload)
+	wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(innerBytes)}})
+	raw := ")]}'\n9999\n" + string(wrapper) + "\n"
+
+	var sc FrameScanner
+	var frames [][]any
+	for i := 0; i < len(raw); i += 17 {
+		end := i + 17
+		if end > len(raw) {
+			end = len(raw)
+		}
+		frames = append(frames, sc.Push(raw[i:end])...)
+	}
+	if len(frames) != 1 {
+		t.Fatalf("got %d frames, want 1", len(frames))
+	}
+	row := frames[0][0].([]any)
+	var data []any
+	if err := json.Unmarshal([]byte(row[2].(string)), &data); err != nil {
+		t.Fatal(err)
+	}
+	cand := data[4].([]any)[0].([]any)
+	if got := StepsOf(cand); got != "Step 1\n\nStep 2" {
+		t.Fatalf("StepsOf = %q, want %q", got, "Step 1\n\nStep 2")
+	}
+	if got := AnswerOf(cand); got != "Hello world\nDone!" {
+		t.Fatalf("AnswerOf = %q, want %q", got, "Hello world\nDone!")
+	}
+}
+
+func TestUsableCarsAndCookies(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	cars := []Car{
+		{CarID: "ultra", Status: 1, IsUltra: true, Usage: &CarUsage{FiveHour: &CarUsageWindow{RemainingPercent: f(99)}}},
+		{CarID: "dead", Status: 0, Usage: &CarUsage{FiveHour: &CarUsageWindow{RemainingPercent: f(90)}}},
+		{CarID: "zero", Status: 1, Usage: &CarUsage{FiveHour: &CarUsageWindow{RemainingPercent: f(0)}}},
+		{CarID: "clearing", Status: 1, ClearsInUsage: 1, Usage: &CarUsage{FiveHour: &CarUsageWindow{RemainingPercent: f(80)}}},
+		{CarID: "low", Status: 1, Usage: &CarUsage{FiveHour: &CarUsageWindow{RemainingPercent: f(30)}, Weekly: &CarUsageWindow{RemainingPercent: f(90)}}},
+		{CarID: "high", Status: 1, Usage: &CarUsage{FiveHour: &CarUsageWindow{RemainingPercent: f(85)}, Weekly: &CarUsageWindow{RemainingPercent: f(70)}}},
+	}
+	got := UsableCars(cars)
+	if len(got) != 2 || got[0].CarID != "high" || got[1].CarID != "low" {
+		t.Fatalf("UsableCars = %+v, want [high low]", got)
+	}
+
+	merged := MergeCookies([]string{"a=1; Path=/", "b=2"}, []string{"a=9; HttpOnly", "c=3"})
+	if CookieHeader(merged) != "a=9; b=2; c=3" {
+		t.Fatalf("CookieHeader = %q", CookieHeader(merged))
+	}
+}
+
+func TestToolBridgeParseAndSanitize(t *testing.T) {
+	allowed := map[string]bool{"read": true, "fetch": true}
+
+	if !MayBeEnvelope("  ```json\n{\"tool_calls\":") {
+		t.Fatal("expected fenced json prefix to be envelope candidate")
+	}
+	if MayBeEnvelope("Hello, here is a normal response.") {
+		t.Fatal("normal prose should not be envelope candidate")
+	}
+
+	broken := "```json\n{\"tool_calls\":[{\"name\":\"read\",\"arguments\":{\"path\":\"C:\\Users\\demo\\file.txt\",\"note\":\"line1\nline2\",}},]}\n```"
+	calls, ok := ParseToolCalls(broken, allowed, 0)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("ParseToolCalls failed on repairable JSON: ok=%v calls=%+v", ok, calls)
+	}
+	if calls[0].Name != "read" {
+		t.Fatalf("name = %q, want read", calls[0].Name)
+	}
+
+	if _, ok := ParseToolCalls(`{"tool_calls":[{"name":"evil","arguments":{}}]}`, allowed, 0); ok {
+		t.Fatal("disallowed tool should be rejected")
+	}
+
+	wrapped := `{"tool_calls":[{"name":"fetch","arguments":{"url":"https://example.com/api"}}]}`
+	calls, ok = ParseToolCalls(wrapped, allowed, 0)
+	if !ok || calls[0].Arguments["url"] != "https://example.com/api" {
+		t.Fatalf("unwrapped url = %v", calls[0].Arguments["url"])
+	}
+}
+
+func TestAdapterEndToEndAndFailover(t *testing.T) {
+	var streamCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/frontend-api/login":
+			w.Header().Add("Set-Cookie", "share-session=abc; Path=/")
+			_, _ = w.Write([]byte(`{"code":1}`))
+		case "/frontend-api/geminiCarpage":
+			_, _ = w.Write([]byte(`{"code":1,"data":{"list":[{"carID":"car-1","status":1,"usage":{"five_hour":{"remaining_percent":90}}},{"carID":"car-2","status":1,"usage":{"five_hour":{"remaining_percent":80}}}],"total":2}}`))
+		case "/auth/loginSession":
+			carID := r.URL.Query().Get("carid")
+			w.Header().Add("Set-Cookie", "car="+carID+"; Path=/")
+			_, _ = w.Write([]byte(`{"code":1,"data":"/app"}`))
+		case "/app/":
+			_, _ = w.Write([]byte(`<html>"SNlM0e":"at_tok","FdrFJe":"fsid_tok","cfb2h":"bl_tok"</html>`))
+		case rpcPath:
+			n := streamCalls.Add(1)
+			if n == 1 {
+				_, _ = w.Write([]byte(")]}'\n[[\"wrb.fr\",null,null,null,null,[1173,\"quota\"]]]\n"))
+				return
+			}
+			payload := []any{
+				nil,
+				[]any{"c_conv1", "r_resp1"},
+				nil,
+				nil,
+				[]any{
+					func() []any {
+						c := make([]any, 38)
+						c[0] = "rc_1"
+						c[1] = []any{"This is a full answer that is definitely longer than forty characters to trigger streaming."}
+						c[37] = []any{nil, []any{[]any{"Thinking step"}}}
+						return c
+					}(),
+				},
+			}
+			inner, _ := json.Marshal(payload)
+			wrapper, _ := json.Marshal([]any{[]any{"wrb.fr", nil, string(inner)}})
+			_, _ = fmt.Fprintf(w, ")]}'\n100\n%s\n", string(wrapper))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	snapPath := filepath.Join(t.TempDir(), "session.json")
+	client, _ := NewSiteClient("")
+	sessions := NewSessionManager(client, AccountConfig{
+		Base:      srv.URL,
+		UserToken: "alice",
+		Password:  "secret",
+	}, snapPath)
+	adapter := NewAdapter(client, sessions, "en-US")
+
+	var gotReasoning, gotContent strings.Builder
+	res, err := adapter.Complete(context.Background(), ChatRequest{
+		Model: "gemini-neon",
+		Messages: []ChatMessage{
+			{Role: "user", Content: "Hello"},
+		},
+	}, StreamCallbacks{
+		OnReasoning: func(d string) { gotReasoning.WriteString(d) },
+		OnContent:   func(d string) { gotContent.WriteString(d) },
+	})
+	if err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+	if streamCalls.Load() != 2 {
+		t.Fatalf("expected 2 StreamGenerate calls, got %d", streamCalls.Load())
+	}
+	if gotReasoning.String() != "Thinking step" {
+		t.Fatalf("reasoning = %q", gotReasoning.String())
+	}
+	if !strings.Contains(res.Content, "trigger streaming") || gotContent.String() != res.Content {
+		t.Fatalf("content mismatch: res=%q streamed=%q", res.Content, gotContent.String())
+	}
+
+	sessions2 := NewSessionManager(client, AccountConfig{
+		Base:      srv.URL,
+		UserToken: "alice",
+		Password:  "secret",
+	}, snapPath)
+	snap, err := sessions2.Get(context.Background())
+	if err != nil || snap.CarID != "car-2" {
+		t.Fatalf("warm snapshot adoption failed: snap=%+v err=%v", snap, err)
+	}
+}

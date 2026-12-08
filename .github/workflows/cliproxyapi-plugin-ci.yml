@@ -1,0 +1,47 @@
+name: CLIProxyAPI Plugin CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'cliproxyapi-plugin/**'
+      - '.github/workflows/cliproxyapi-plugin-ci.yml'
+  pull_request:
+    paths:
+      - 'cliproxyapi-plugin/**'
+      - '.github/workflows/cliproxyapi-plugin-ci.yml'
+
+jobs:
+  test-and-build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            ext: so
+          - os: macos-14
+            ext: dylib
+          - os: windows-latest
+            ext: dll
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: cliproxyapi-plugin/go.sum
+
+      - name: Test
+        working-directory: cliproxyapi-plugin
+        env:
+          CGO_ENABLED: '1'
+        run: go test -v ./...
+
+      - name: Build dynamic library
+        working-directory: cliproxyapi-plugin
+        env:
+          CGO_ENABLED: '1'
+        run: go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o dist/gemini-web.${{ matrix.ext }} .

@@ -1,0 +1,234 @@
+name: Release CLIProxyAPI Plugin
+
+on:
+  push:
+    tags:
+      - 'cliproxyapi-plugin-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Plugin release version without v prefix (e.g. 0.1.0)'
+        required: true
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+            TAG="cliproxyapi-plugin-v${VERSION}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#cliproxyapi-plugin-v}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve-version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            ext: so
+            cc: gcc
+            cgo_cflags: '-march=x86-64'
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            ext: so
+            cc: aarch64-linux-gnu-gcc
+            cgo_cflags: '-march=armv8-a'
+          - runner: macos-14
+            goos: darwin
+            goarch: arm64
+            ext: dylib
+            cc: clang
+            cgo_cflags: '-arch arm64 -march=armv8-a'
+            cgo_ldflags: '-arch arm64'
+          - runner: macos-14
+            goos: darwin
+            goarch: amd64
+            ext: dylib
+            cc: clang
+            cgo_cflags: '-arch x86_64 -march=x86-64'
+            cgo_ldflags: '-arch x86_64'
+          - runner: windows-latest
+            goos: windows
+            goarch: amd64
+            ext: dll
+            cc: gcc
+            cgo_cflags: '-march=x86-64'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: cliproxyapi-plugin/go.sum
+
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.goos == 'linux' && matrix.goarch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Run unit tests (native targets)
+        if: (matrix.goos == 'linux' && matrix.goarch == 'amd64') || (matrix.goos == 'darwin' && matrix.goarch == 'arm64') || matrix.goos == 'windows'
+        working-directory: cliproxyapi-plugin
+        env:
+          CGO_ENABLED: '1'
+        run: go test -v ./...
+
+      - name: Build and package plugin (Unix)
+        if: matrix.goos != 'windows'
+        working-directory: cliproxyapi-plugin
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOAMD64: v1
+          GOARM64: v8.0
+          CC: ${{ matrix.cc }}
+          CGO_CFLAGS: ${{ matrix.cgo_cflags }}
+          CGO_LDFLAGS: ${{ matrix.cgo_ldflags }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          mkdir -p dist
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w -X main.pluginVersion=${VERSION}" -o "dist/gemini-web.${{ matrix.ext }}" .
+          rm -f dist/gemini-web.h
+          ZIP="gemini-web_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+          (cd dist && zip -j "${ZIP}" "gemini-web.${{ matrix.ext }}")
+
+      - name: Build and package plugin (Windows)
+        if: matrix.goos == 'windows'
+        working-directory: cliproxyapi-plugin
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+          GOOS: windows
+          GOARCH: amd64
+          GOAMD64: v1
+          CC: gcc
+          CGO_CFLAGS: '-march=x86-64'
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w -X main.pluginVersion=$env:VERSION" -o dist/gemini-web.dll .
+          Remove-Item -Force -ErrorAction SilentlyContinue dist/gemini-web.h
+          Compress-Archive -Force -Path dist/gemini-web.dll -DestinationPath "dist/gemini-web_$($env:VERSION)_windows_amd64.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: cliproxyapi-plugin/dist/gemini-web_*.zip
+
+  publish:
+    needs: [resolve-version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums and registry.json
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd release-assets
+          sha256sum gemini-web_*.zip > checksums.txt
+          cat checksums.txt
+          cd ..
+          python3 - <<'PY'
+          import hashlib, json, os, re
+          version = os.environ['VERSION']
+          tag = os.environ['TAG']
+          repo = os.environ['REPO']
+          artifacts = []
+          for fname in sorted(os.listdir('release-assets')):
+              m = re.match(r'^gemini-web_(.+)_(darwin|linux|windows)_(amd64|arm64)\.zip$', fname)
+              if not m:
+                  continue
+              path = os.path.join('release-assets', fname)
+              data = open(path, 'rb').read()
+              artifacts.append({
+                  'goos': m.group(2),
+                  'goarch': m.group(3),
+                  'url': f'https://github.com/{repo}/releases/download/{tag}/{fname}',
+                  'sha256': hashlib.sha256(data).hexdigest(),
+                  'size': len(data),
+              })
+          reg = {
+              'schema_version': 2,
+              'plugins': [
+                  {
+                      'id': 'gemini-web',
+                      'name': 'Gemini-Web Provider',
+                      'description': 'Call Gemini-Web models (gemini-auto, gemini-hydrogen, gemini-neon) natively through CLIProxyAPI without Node.js or a local proxy port.',
+                      'author': 'dawn2766',
+                      'version': version,
+                      'repository': f'https://github.com/{repo}',
+                      'homepage': f'https://github.com/{repo}/tree/main/cliproxyapi-plugin',
+                      'license': 'MIT',
+                      'tags': ['provider', 'gemini'],
+                      'install': {
+                          'type': 'direct',
+                          'artifacts': artifacts,
+                      },
+                  }
+              ],
+          }
+          with open('registry.json', 'w', encoding='utf-8') as f:
+              json.dump(reg, f, indent=2)
+              f.write('\n')
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "CLIProxyAPI Plugin v${VERSION}" --notes "Native CLIProxyAPI dynamic library plugin for Gemini-Web (v${VERSION})."
+          fi
+
+      - name: Commit updated registry.json to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add registry.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(cliproxyapi-plugin): update registry.json for v${{ needs.resolve-version.outputs.version }}"
+            git push origin HEAD:main
+          fi

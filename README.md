@@ -130,3 +130,9 @@ node test-client.mjs   # 设置页：渲染、字段、不回显密码、错误�
 ```
 
 测试全部离线，不需要账号。
+
+## 作为 CLIProxyAPI 原生插件使用（可选）
+
+如果希望在 Claude Code、Codex、OpenCode 等其他 harness 中通过 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 调用 Gemini-Web，本仓库在独立目录 [cliproxyapi-plugin/](cliproxyapi-plugin/README.md) 下提供了纯 Go 编译的原生动态库插件与插件商店源 [registry.json](registry.json)。
+
+该插件与现有 DSH 插件完全隔离（不会被 `package.json` 的 `files` 白名单打进 DSH 安装包），不影响 DSH 端任何安装体积与运行行为。详见 [cliproxyapi-plugin/README.md](cliproxyapi-plugin/README.md)。
